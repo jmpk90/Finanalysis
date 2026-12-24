@@ -6,19 +6,21 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import requests
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
 import warnings
 import io
 import re
-import json
 import sys, os
 import openpyxl
 sys.path.insert(0, os.path.dirname(__file__))
+from equitex_core import clean_portfolios, clean_qty, decision_for, has_price, holding_value, num
+from equitex_store import notify
 try:
     from finance_advisor import page_finance
     _FA_AVAILABLE = True
 except Exception as _fa_err:
     _FA_AVAILABLE = False
-    _FA_ERR = str(_fa_err)
+    pass
     import logging as _lg; _lg.getLogger("equitex.app").error("finance_advisor import failed", exc_info=True)
 
 try:
@@ -26,7 +28,7 @@ try:
     _MF_AVAILABLE = True
 except Exception as _mf_err:
     _MF_AVAILABLE = False
-    _MF_ERR = str(_mf_err)
+    pass
     import logging as _lg; _lg.getLogger("equitex.app").error("mf_module import failed", exc_info=True)
 warnings.filterwarnings("ignore")
 
@@ -1012,6 +1014,10 @@ def _polish_css():
         white-space: nowrap; overflow: visible !important; text-overflow: clip !important;
     }
     .stButton > button { letter-spacing: .4px !important; padding: .4rem .7rem !important; min-height: 38px; }
+    /* Main action buttons. Selector is deliberately specific: the general .stButton rules use !important. */
+    html body .stApp button[kind^="primary"][data-testid], html body .stApp .stButton > button[kind="primary"] {
+        background: var(--accent-green) !important; border-color: var(--accent-green) !important; color: #FFFFFF !important; }
+    html body .stApp button[kind^="primary"][data-testid] * { color: #FFFFFF !important; }
     @media (max-width: 640px) {
         .block-container { padding-left: .8rem !important; padding-right: .8rem !important; }
         [data-testid="stForm"] { padding: 14px !important; }
@@ -1050,6 +1056,14 @@ def fmt_inr(val):
     if abs(val) >= 1e5: return f"₹{val/1e5:.1f}L"
     return f"₹{val:,.0f}"
 
+def money(val, signed=False):
+    """Exact rupees, respecting the hide-values switch. Use for every personal amount."""
+    if _values_hidden():
+        return "••••••"
+    val = num(val)
+    sign = "−" if val < 0 else ("+" if signed else "")
+    return f"{sign}₹{abs(val):,.0f}"
+
 def score_to_badge_html(score_100):
     if score_100 >= 75: grade, cls = "A", "grade-A"
     elif score_100 >= 60: grade, cls = "B", "grade-B"
@@ -1072,7 +1086,23 @@ def score_bar_html(score_100):
 
 def decision_badge(decision):
     cls = {"BUY":"badge-buy","HOLD":"badge-hold","AVOID":"badge-avoid"}.get(decision,"badge-hold")
-    return f'<span class="badge {cls}">{decision}</span>'
+    return f'<span class="badge {cls}">{_esc(decision)}</span>'
+
+def portfolio_totals(stocks):
+    """(invested, value, pnl, pnl %, unpriced count) — the one place these are computed.
+    Unpriced stocks count at cost."""
+    inv = sum(num(s.get("invested")) for s in stocks)
+    val = sum(holding_value(s) for s in stocks)
+    return inv, val, val - inv, (val - inv) / inv * 100 if inv > 0 else 0.0, sum(1 for s in stocks if not has_price(s))
+
+def unpriced_note(n):
+    if n:
+        st.caption(f"ℹ️ {n} stock{'s have' if n != 1 else ' has'} no live price and {'are' if n != 1 else 'is'} counted at cost. "
+                   "Check the ticker, or run Analyze to try again.")
+
+def avg_score_of(results):
+    ok = [r["score_100"] for r in results if not r.get("error")]
+    return round(np.mean(ok)) if ok else None
 
 def portfolio_color(idx): return PORTFOLIO_COLORS[idx % len(PORTFOLIO_COLORS)]
 
@@ -1080,8 +1110,13 @@ def portfolio_color(idx): return PORTFOLIO_COLORS[idx % len(PORTFOLIO_COLORS)]
 # DIVIDEND FUNCTIONS
 # ─────────────────────────────────────────────
 @st.cache_data(ttl=3600, show_spinner=False)
+def _dividend_source(ticker):
+    """Raises on failure, so failures are not cached."""
+    stock = yf.Ticker(ticker)
+    return stock.info or {}, stock.dividends
+
 def fetch_dividend_data(ticker_symbol, qty=0):
-    """Fetch 3 years dividend history for a ticker."""
+    """3 years of dividend history. total_received assumes today's quantity was held throughout."""
     result = {
         "yield_pct": None,
         "history": {},        # {year: total_dividend_per_share}
@@ -1092,28 +1127,29 @@ def fetch_dividend_data(ticker_symbol, qty=0):
         "forward_annual": None,
     }
     try:
-        stock = yf.Ticker(ticker_symbol)
-        info = stock.info
-
-        # Dividend yield
-        dy = safe_get(info.get("dividendYield"))
-        result["yield_pct"] = dy * 100 if dy else None
+        info, dividends = _dividend_source(ticker_symbol)
 
         # Forward annual dividend
         result["forward_annual"] = safe_get(info.get("dividendRate"))
 
+        # Yield = annual dividend / price. (Yahoo's own dividendYield field has changed
+        # between fraction and percent across yfinance versions, so it isn't used.)
+        price = num(info.get("currentPrice")) or num(info.get("regularMarketPrice")) or num(info.get("previousClose"))
+        annual = num(result["forward_annual"])
+
         # 3-year history
         now = datetime.now()
         start = now - timedelta(days=365*3 + 30)
-        dividends = stock.dividends
-
         if dividends is not None and not dividends.empty:
             # Filter last 3 years
+            dividends = dividends.copy()
             dividends.index = pd.to_datetime(dividends.index).tz_localize(None)
+            if not annual:
+                annual = float(dividends[dividends.index >= pd.Timestamp(now - timedelta(days=365))].sum())
             three_yr_divs = dividends[dividends.index >= pd.Timestamp(start)]
 
             if not three_yr_divs.empty:
-                for year in [now.year - 2, now.year - 1, now.year]:
+                for year in [now.year - 3, now.year - 2, now.year - 1, now.year]:
                     yr_total = three_yr_divs[three_yr_divs.index.year == year].sum()
                     if yr_total > 0:
                         result["history"][year] = round(yr_total, 2)
@@ -1123,11 +1159,13 @@ def fetch_dividend_data(ticker_symbol, qty=0):
                 result["last_dividend"] = round(float(three_yr_divs.iloc[-1]), 2)
 
                 # Consistency badge
-                years_with_div = len([y for y in result["history"].values() if y > 0])
+                # The running year may not have paid yet, so judge the last 3 complete years.
+                years_with_div = sum(1 for y in range(now.year - 3, now.year)
+                                     if dividends[dividends.index.year == y].sum() > 0)
                 if years_with_div >= 3:
                     result["consistency"] = "CONSISTENT"
                     result["consistency_label"] = "Consistent Payer"
-                elif years_with_div >= 1:
+                elif years_with_div >= 1 or result["history"]:
                     result["consistency"] = "IRREGULAR"
                     result["consistency_label"] = "Irregular Payer"
                 else:
@@ -1139,8 +1177,9 @@ def fetch_dividend_data(ticker_symbol, qty=0):
         else:
             result["consistency"] = "NO_DIV"
             result["consistency_label"] = "No Dividend"
-    except:
-        pass
+        result["yield_pct"] = annual / price * 100 if annual and price else None
+    except Exception:
+        _log.warning("Dividend lookup failed for %s", ticker_symbol, exc_info=True)
     return result
 
 def render_dividend_section(div_data):
@@ -1196,7 +1235,7 @@ def render_dividend_section(div_data):
                 <div>
                     <div class="stat-label">TOTAL RCVD (3Y)</div>
                     <div class="stat-value cyan">{total_str}</div>
-                    <div class="stat-sub">based on your qty</div>
+                    <div class="stat-sub">if you held today's qty throughout</div>
                 </div>
             </div>
             <div class="sec-hdr">3-YEAR DIVIDEND PER SHARE HISTORY</div>
@@ -1230,9 +1269,9 @@ def compute_indicators(df):
     df["BB_Lower"] = sma20 - 2*std20
     df["BB_Mid"]   = sma20
     df["Vol_MA20"] = vol.rolling(20).mean()
-    df["Support"]       = low.rolling(60).min()
-    df["StrongSupport"] = low.rolling(120).min()
-    df["Resistance"]    = high.rolling(60).max()
+    df["Support"]       = low.rolling(60, min_periods=1).min()
+    df["StrongSupport"] = low.rolling(120, min_periods=1).min()
+    df["Resistance"]    = high.rolling(60, min_periods=1).max()
     return df
 
 # ─────────────────────────────────────────────
@@ -1331,56 +1370,52 @@ def fundamental_score(info):
     return round(min(score, 5), 1), reasons, warnings_list
 
 
-def fetch_screener_data(ticker):
-    """Scrape Screener.in for PE, ROE, ROCE, sales growth, D/E, promoter holding."""
-    R = {"pe":None,"roe":None,"roce":None,"sales_growth":None,"debt_equity":None,"promoter_pct":None,"ok":False}
-    try:
-        sym = ticker.replace(".NS","").replace(".BO","").replace("-","")
-        for suffix in ["/consolidated/","/standalone/","/"]:
-            url = f"https://www.screener.in/company/{sym}{suffix}"
-            r = requests.get(url, headers={"User-Agent":"Mozilla/5.0"}, timeout=8)
-            if r.status_code == 200: break
-        if r.status_code != 200: return R
-        t = r.text
-        for pat in [r'Stock P/E.*?<span[^>]*>\s*([\d.]+)',r'P/E\s*</td>.*?<td[^>]*>\s*([\d.]+)']:
-            m = re.search(pat, t, re.DOTALL|re.I)
-            if m:
-                try: R["pe"] = float(m.group(1)); break
-                except: pass
-        m = re.search(r'Return on equity.*?([\d.]+)\s*%', t, re.DOTALL|re.I)
-        if m:
-            try: R["roe"] = float(m.group(1))/100
-            except: pass
-        m = re.search(r'ROCE.*?([\d.]+)\s*%', t, re.DOTALL|re.I)
-        if m:
-            try: R["roce"] = float(m.group(1))/100
-            except: pass
-        m = re.search(r'Sales growth.*?(\d[\d.]*)\s*%', t, re.DOTALL|re.I)
-        if m:
-            try: R["sales_growth"] = float(m.group(1))/100
-            except: pass
-        m = re.search(r'Promoter[s]?\s+(?:holding)?\s*[\W\s]*?([\d.]+)\s*%', t, re.I|re.DOTALL)
-        if m:
-            try: R["promoter_pct"] = float(m.group(1))
-            except: pass
-        for pat in [r'Debt to equity.*?<b>\s*([\d.]+)',r'D/E.*?([\d.]+)']:
-            m = re.search(pat, t, re.DOTALL|re.I)
-            if m:
-                try: R["debt_equity"] = float(m.group(1)); break
-                except: pass
-        R["ok"] = True
-    except: pass
+def parse_screener(t):
+    """Read the figures from a Screener.in company page. A figure that isn't found
+    stays None — it is never guessed from nearby text."""
+    R = {"pe":None,"roe":None,"roce":None,"sales_growth":None,"promoter_pct":None,"ok":False}
+
+    def ratio(label):
+        m = re.search(r'<span class="name">\s*' + label + r'\s*</span>(.*?)</li>', t, re.S | re.I)
+        n = re.search(r'<span class="number">\s*(-?[\d,.]+)', m.group(1)) if m else None
+        return num(n.group(1), None) if n else None
+    R["pe"] = ratio(r"Stock P/E")
+    for key, label in (("roe", "ROE"), ("roce", "ROCE")):
+        v = ratio(label)
+        R[key] = v / 100 if v is not None else None
+    m = re.search(r'Compounded Sales Growth(.*?)</table>', t, re.S | re.I)
+    m = re.search(r'TTM:?\s*</td>\s*<td[^>]*>\s*(-?[\d.]+)\s*%', m.group(1), re.S | re.I) if m else None
+    if m: R["sales_growth"] = float(m.group(1)) / 100
+    m = re.search(r'id="shareholding"(.*?)</section>', t, re.S | re.I)
+    m = re.search(r'Promoters.*?</tr>', m.group(1), re.S | re.I) if m else None
+    pcts = re.findall(r'<td[^>]*>\s*([\d.]+)\s*%', m.group(0)) if m else []
+    if pcts: R["promoter_pct"] = float(pcts[-1])                     # latest quarter
+    R["ok"] = any(v is not None for k, v in R.items() if k != "ok")
     return R
+
+@st.cache_data(ttl=6*3600, show_spinner=False)
+def _screener_page(sym):
+    for suffix in ("/consolidated/", "/"):
+        r = requests.get(f"https://www.screener.in/company/{sym}{suffix}", headers={"User-Agent":"Mozilla/5.0"}, timeout=8)
+        if r.status_code == 200:
+            R = parse_screener(r.text)
+            if R["pe"] is not None or suffix == "/":
+                return R
+    raise ValueError(f"no Screener page for {sym}")
+
+def fetch_screener_data(ticker):
+    try:
+        return _screener_page(requests.utils.quote(ticker.replace(".NS","").replace(".BO","")))
+    except Exception:
+        _log.info("Screener data unavailable for %s", ticker, exc_info=True)
+        return parse_screener("")
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_ticker_info_cached(ticker):
     """Cached .info lookup — used for peer comparison so the same 4 sector
     peers aren't re-fetched from Yahoo on every single stock analysis."""
-    try:
-        return yf.Ticker(ticker).info
-    except Exception:
-        return {}
+    return yf.Ticker(ticker).info or {}
 
 def peer_comparison_score(ticker, info, screener):
     """Compare stock vs sector peers. Returns 0-15 pts."""
@@ -1388,7 +1423,7 @@ def peer_comparison_score(ticker, info, screener):
         "IT":["TCS.NS","INFY.NS","WIPRO.NS","HCLTECH.NS","TECHM.NS"],
         "Banking":["HDFCBANK.NS","ICICIBANK.NS","SBIN.NS","KOTAKBANK.NS","AXISBANK.NS"],
         "Energy":["RELIANCE.NS","ONGC.NS","BPCL.NS","IOC.NS"],
-        "Auto":["MARUTI.NS","TATAMOTORS.NS","M&M.NS","BAJAJ-AUTO.NS","HEROMOTOCO.NS"],
+        "Auto":["MARUTI.NS","TMPV.NS","M&M.NS","BAJAJ-AUTO.NS","HEROMOTOCO.NS"],
         "Pharma":["SUNPHARMA.NS","DRREDDY.NS","CIPLA.NS","DIVISLAB.NS"],
         "FMCG":["HINDUNILVR.NS","ITC.NS","NESTLEIND.NS","BRITANNIA.NS","DABUR.NS"],
         "NBFC":["BAJFINANCE.NS","BAJAJFINSV.NS","MUTHOOTFIN.NS","CHOLAFIN.NS"],
@@ -1530,57 +1565,71 @@ def compute_buy_plan(df, info):
 # ─────────────────────────────────────────────
 # SENTIMENT & NEWS
 # ─────────────────────────────────────────────
+_POS_RE = re.compile(r"\b(" + "|".join(POSITIVE_WORDS) + r")(s|es|ed|ing)?\b", re.I)
+_NEG_RE = re.compile(r"\b(" + "|".join(NEGATIVE_WORDS) + r")(s|es|ed|ing)?\b", re.I)
+NO_NEWS = "No recent news"
+
+def headline_balance(h):
+    """Positive minus negative words, whole words only ('window' is not 'win')."""
+    return len(_POS_RE.findall(h)) - len(_NEG_RE.findall(h))
+
+def headline_tag(h):
+    b = headline_balance(h)
+    return ('<span class="sent-pos">POSITIVE</span>' if b > 0 else
+            '<span class="sent-neg">NEGATIVE</span>' if b < 0 else '<span class="sent-neu">NEUTRAL</span>')
+
 def analyze_sentiment(headlines):
-    if not headlines: return 0, "Neutral"
-    total = 0
-    for h in headlines:
-        hl = h.lower()
-        total += sum(1 for w in POSITIVE_WORDS if w in hl) - sum(1 for w in NEGATIVE_WORDS if w in hl)
-    avg = total / len(headlines)
+    if not headlines: return 0, NO_NEWS
+    avg = sum(headline_balance(h) for h in headlines) / len(headlines)
     if avg >= 1.5:    return avg, "Strongly Positive"
     elif avg >= 0.5:  return avg, "Positive"
     elif avg >= -0.4: return avg, "Neutral"
     elif avg >= -1.5: return avg, "Negative"
     else:             return avg, "Strongly Negative"
 
-def fetch_news(ticker_symbol, company_name):
-    headlines = []
-    try:
-        url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker_symbol}&region=IN&lang=en-IN"
-        resp = requests.get(url, timeout=5)
-        if resp.status_code == 200:
-            titles = re.findall(r'<title><!\[CDATA\[(.*?)\]\]></title>', resp.text)
-            titles = [t for t in titles if "Yahoo" not in t and len(t) > 15]
-            headlines = titles[:8]
-    except: pass
-    if not headlines:
-        headlines = [
-            f"{company_name or ticker_symbol} announces quarterly results",
-            f"Analysts review {company_name or ticker_symbol} outlook",
-            f"Market update: {ticker_symbol} performance review"
-        ]
-    return headlines
+def parse_news_rss(content):
+    from xml.etree import ElementTree
+    root = ElementTree.fromstring(content)
+    titles = [(i.findtext("title") or "").strip() for i in root.iter("item")]
+    return [t for t in titles if len(t) > 15][:8]
 
-def generate_commentary(info, df, tech_s, fund_s, total_score, cagr, bp, sent_label):
+@st.cache_data(ttl=1800, show_spinner=False)
+def _news(ticker_symbol):
+    r = requests.get("https://feeds.finance.yahoo.com/rss/2.0/headline",
+                     params={"s": ticker_symbol, "region": "IN", "lang": "en-IN"},
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+    r.raise_for_status()
+    return parse_news_rss(r.content)
+
+def fetch_news(ticker_symbol, company_name=None):
+    """Real headlines only; an empty list when there are none."""
+    try:
+        return _news(ticker_symbol)
+    except Exception:
+        _log.info("News unavailable for %s", ticker_symbol, exc_info=True)
+        return []
+
+def generate_commentary(info, df, tech_s, fund_s, score_100, cagr, bp, sent_label):
     price  = df["Close"].iloc[-1]
     name   = safe_get(info.get("longName"), info.get("shortName", "This company"))
     sector = safe_get(info.get("sector"), "N/A")
     pe, roe = safe_get(info.get("trailingPE")), safe_get(info.get("returnOnEquity"))
-    decision = "BUY" if total_score >= 8 else ("HOLD" if total_score >= 6 else "AVOID")
+    decision = decision_for(score_100)
     lines = []
     if decision == "BUY":
-        lines.append(f"**{name}** presents a compelling investment case at current levels, scoring {total_score}/10 — firmly in the accumulation zone.")
+        lines.append(f"**{name}** scores well on this app's checks, at {score_100}/100.")
     elif decision == "HOLD":
-        lines.append(f"**{name}** shows mixed signals with a score of {total_score}/10. Patient investors can hold; fresh entry should wait for a better setup.")
+        lines.append(f"**{name}** shows mixed signals with a score of {score_100}/100. Some checks pass and others don't.")
     else:
-        lines.append(f"**{name}** shows weakness across multiple dimensions with a score of {total_score}/10. Capital preservation recommended.")
+        lines.append(f"**{name}** shows weakness across multiple dimensions with a score of {score_100}/100. Review the warnings before adding more.")
     rsi = df["RSI"].iloc[-1]
     macd_bull = df["MACD"].iloc[-1] > df["MACD_Signal"].iloc[-1]
-    above_200 = price > df["SMA200"].iloc[-1]
-    lines.append(f"**Technically**, the stock is {'above' if above_200 else 'below'} its 200 DMA, RSI at {rsi:.0f} ({'healthy' if 40<rsi<70 else 'extended' if rsi>70 else 'oversold'}), MACD {'bullish' if macd_bull else 'bearish'}. Technicals: {tech_s}/5.")
+    s200 = df["SMA200"].iloc[-1]
+    dma = "has too little history for a 200 DMA" if np.isnan(s200) else f"is {'above' if price > s200 else 'below'} its 200 DMA"
+    lines.append(f"**Technically**, the stock {dma}, RSI at {rsi:.0f} ({'healthy' if 40<rsi<70 else 'extended' if rsi>70 else 'oversold'}), MACD {'bullish' if macd_bull else 'bearish'}. Technicals: {tech_s}/5.")
     lines.append(f"**Fundamentally**, {sector} sector with {'PE of '+str(round(pe,1)) if pe else 'PE N/A'}, ROE {pct(roe) if roe else 'N/A'}. Fundamentals: {fund_s}/5.")
-    lines.append(f"**3-Year Projection**: Expected blended CAGR ~{cagr}%, implying ₹{bp['current']*((1+cagr/100)**3):.0f} target by {datetime.now().year+3}.")
-    lines.append(f"**Sentiment**: {sent_label} based on recent news flow.")
+    lines.append(f"**3-Year illustration**: if the price grew {cagr}% a year (a rule-of-thumb rate, not a forecast) it would reach ₹{bp['current']*((1+cagr/100)**3):.0f} by {datetime.now().year+3}.")
+    lines.append(f"**News**: {sent_label}." if sent_label == NO_NEWS else f"**News**: {sent_label}, based on words in recent headlines.")
     lines.append(f"**Risk**: Stop loss ₹{bp['stop_loss']} (2× ATR). Staggered entry: 40% at ₹{bp['current']}, 30% at ₹{bp['support']}, 30% at ₹{bp['strong_support']}.")
     return "\n\n".join(lines)
 
@@ -1774,39 +1823,6 @@ def build_chart_enhanced(df, bp, show_fib=True, show_sr=True, term_view="All Ind
                          row=i, col=1, color="rgba(128,128,128,0.6)")
     return fig
 
-def build_chart(df, bp):
-    fig = make_subplots(rows=3, cols=1, row_heights=[0.6, 0.2, 0.2],
-                        shared_xaxes=True, vertical_spacing=0.03)
-    fig.add_trace(go.Candlestick(
-        x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
-        name="Price", increasing_line_color="#00c87a", decreasing_line_color="#ff3b5c",
-        increasing_fillcolor="#00c87a", decreasing_fillcolor="#ff3b5c"
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["SMA50"],  name="50 DMA",  line=dict(color="#ffb000", width=1.5, dash="dot")), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["SMA200"], name="200 DMA", line=dict(color="#0090ff", width=2)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["BB_Upper"], name="BB Upper", line=dict(color="rgba(128,128,128,0.6)", width=1, dash="dash"), opacity=0.6), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["BB_Lower"], name="BB Lower", line=dict(color="rgba(128,128,128,0.6)", width=1, dash="dash"), opacity=0.6, fill="tonexty", fillcolor="rgba(61,82,104,0.05)"), row=1, col=1)
-    fig.add_hline(y=bp["support"],   line_color="#ffb000", line_dash="dot",    annotation_text=f"Support ₹{bp['support']}", annotation_font_color="#ffb000", row=1, col=1)
-    fig.add_hline(y=bp["stop_loss"], line_color="#ff3b5c", line_dash="dashdot", annotation_text=f"Stop Loss ₹{bp['stop_loss']}", annotation_font_color="#ff3b5c", row=1, col=1)
-    bar_colors = ["#00c87a" if c >= o else "#ff3b5c" for c, o in zip(df["Close"], df["Open"])]
-    fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="Volume", marker_color=bar_colors, opacity=0.6), row=2, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["Vol_MA20"], name="Vol MA20", line=dict(color="#0090ff", width=1)), row=2, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], name="RSI", line=dict(color="#a855f7", width=1.5)), row=3, col=1)
-    fig.add_hline(y=70, line_color="#ff3b5c", line_dash="dot", row=3, col=1)
-    fig.add_hline(y=30, line_color="#00c87a", line_dash="dot", row=3, col=1)
-    fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#7a90a8", family="Fira Code"),
-        showlegend=True,
-        legend=dict(bgcolor="rgba(0,0,0,0)", bordercolor="#1e2d3d", borderwidth=1, font=dict(size=10)),
-        xaxis_rangeslider_visible=False, height=640,
-        margin=dict(l=10, r=10, t=30, b=10)
-    )
-    for i in range(1, 4):
-        fig.update_xaxes(gridcolor="rgba(128,128,128,0.15)", showgrid=True, zeroline=False, row=i, col=1, color="rgba(128,128,128,0.6)")
-        fig.update_yaxes(gridcolor="rgba(128,128,128,0.15)", showgrid=True, zeroline=False, row=i, col=1, color="rgba(128,128,128,0.6)")
-    return fig
-
 def build_stock_chart(df, buy_price, ticker):
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=df.index, y=df["Close"], name="Price", line=dict(color="#0090ff", width=2)))
@@ -1832,7 +1848,7 @@ KNOWN_MAP = {
     "HDFCBANK":"HDFCBANK.NS","INFOSYS":"INFY.NS","INFY":"INFY.NS",
     "WIPRO":"WIPRO.NS","ICICI BANK":"ICICIBANK.NS","SBI":"SBIN.NS",
     "BAJAJ FINANCE":"BAJFINANCE.NS","MARUTI":"MARUTI.NS",
-    "TATA MOTORS":"TATAMOTORS.NS","ASIAN PAINTS":"ASIANPAINT.NS",
+    "TATA MOTORS":"TMPV.NS","ASIAN PAINTS":"ASIANPAINT.NS",
     "KOTAK":"KOTAKBANK.NS","AXIS BANK":"AXISBANK.NS",
     "HINDUSTAN UNILEVER":"HINDUNILVR.NS","HUL":"HINDUNILVR.NS",
     "NESTLE":"NESTLEIND.NS","ITC":"ITC.NS","BHARTI AIRTEL":"BHARTIARTL.NS",
@@ -1846,21 +1862,94 @@ KNOWN_MAP = {
     "HINDALCO":"HINDALCO.NS","JSW STEEL":"JSWSTEEL.NS",
     "GRASIM":"GRASIM.NS","INDUSIND BANK":"INDUSINDBK.NS",
     "TECH MAHINDRA":"TECHM.NS","HAVELLS":"HAVELLS.NS",
-    "PIDILITE":"PIDILITIND.NS","ZOMATO":"ZOMATO.NS","PAYTM":"PAYTM.NS",
+    "PIDILITE":"PIDILITIND.NS","ZOMATO":"ETERNAL.NS","ETERNAL":"ETERNAL.NS","PAYTM":"PAYTM.NS",
     "HCLTECH":"HCLTECH.NS","LTI":"LTIM.NS","MPHASIS":"MPHASIS.NS",
     "TATA POWER":"TATAPOWER.NS","ADANI GREEN":"ADANIGREEN.NS",
     "VEDANTA":"VEDL.NS","SAIL":"SAIL.NS","IRCTC":"IRCTC.NS",
+    "KOTAK MAHINDRA BANK":"KOTAKBANK.NS","KOTAK BANK":"KOTAKBANK.NS","STATE BANK OF INDIA":"SBIN.NS",
+    "LARSEN AND TOUBRO":"LT.NS","LARSEN TOUBRO":"LT.NS","BHARAT ELECTRONICS":"BEL.NS","TATA CONSULTANCY SERVICES":"TCS.NS",
+    "RELIANCE INDUSTRIES":"RELIANCE.NS","MARUTI SUZUKI":"MARUTI.NS","MARUTI SUZUKI INDIA":"MARUTI.NS",
+    "TITAN COMPANY":"TITAN.NS","NESTLE INDIA":"NESTLEIND.NS","TATA CONSUMER PRODUCTS":"TATACONSUM.NS",
+    "HINDALCO INDUSTRIES":"HINDALCO.NS","GRASIM INDUSTRIES":"GRASIM.NS","PIDILITE INDUSTRIES":"PIDILITIND.NS",
+    "SUN PHARMACEUTICAL INDUSTRIES":"SUNPHARMA.NS","DIVIS LABORATORIES":"DIVISLAB.NS","HCL TECHNOLOGIES":"HCLTECH.NS",
+    "ULTRATECH CEMENT":"ULTRACEMCO.NS","DR REDDYS LABORATORIES":"DRREDDY.NS","POWER GRID CORPORATION OF INDIA":"POWERGRID.NS",
 }
+# Symbols that changed; older saved portfolios still use the old ones.
+RENAMED = {"ZOMATO.NS": "ETERNAL.NS", "TATAMOTORS.NS": "TMPV.NS"}
 
-def resolve_ticker(name):
-    if not name: return None
-    nu = name.upper().strip()
-    for key, ticker in KNOWN_MAP.items():
-        if key in nu: return ticker
-    clean = re.sub(r'[^A-Z0-9]', '', re.sub(r'\b(LTD|LIMITED|PVT|PRIVATE|INDIA|INDUSTRIES|CORP|CORPORATION|CO|COMPANY)\b', '', nu).strip())
-    return f"{clean}.NS" if clean else None
+def _norm_company(name):
+    n = str(name).upper().replace("&", " AND ").replace("'", "").replace(".", " ")
+    n = re.sub(r"[^A-Z0-9 ]", " ", n)
+    n = re.sub(r"\b(LTD|LIMITED|PVT|PRIVATE)\b", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+_KNOWN = {_norm_company(k): v for k, v in KNOWN_MAP.items()}
+
+def parse_nse_list(text):
+    """NSE EQUITY_L.csv → ({isin: symbol}, {normalised company name: symbol})"""
+    df = pd.read_csv(io.StringIO(text))
+    df.columns = [c.strip().upper() for c in df.columns]
+    syms = df["SYMBOL"].astype(str).str.strip()
+    return (dict(zip(df["ISIN NUMBER"].astype(str).str.strip(), syms)),
+            {_norm_company(n): s for n, s in zip(df["NAME OF COMPANY"], syms)})
+
+@st.cache_data(ttl=24*3600, show_spinner=False)
+def _nse_list():
+    r = requests.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+    r.raise_for_status()
+    return parse_nse_list(r.text)
+
+_nse_retry_at = 0.0
+
+def nse_list():
+    global _nse_retry_at
+    if datetime.now().timestamp() < _nse_retry_at:
+        return {}, {}
+    try:
+        return _nse_list()
+    except Exception:
+        _nse_retry_at = datetime.now().timestamp() + 60
+        _log.warning("NSE company list unavailable", exc_info=True)
+        return {}, {}
+
+def resolve_ticker(name, isin=""):
+    """(ticker, certain). ISIN first, then an EXACT company name, then live search.
+    certain=False means it is a guess the user must check."""
+    by_isin, by_name = nse_list()
+    isin = str(isin or "").strip().upper()
+    if re.fullmatch(r"IN[A-Z0-9]{10}", isin):
+        if isin in by_isin:
+            return f"{by_isin[isin]}.NS", True
+        hits = search_ticker_live(isin)
+        if hits:
+            return hits[0][1], True
+    n = _norm_company(name)
+    if not n:
+        return None, False
+    if n in _KNOWN:
+        return _KNOWN[n], True
+    if n in by_name:
+        return f"{by_name[n]}.NS", True
+    raw = str(name).strip().upper()
+    if raw in by_isin.values():
+        return f"{raw}.NS", True
+    hits = search_ticker_live(str(name))
+    if hits:
+        exact = [t for label, t in hits if _norm_company(label.split(" — ")[0]) == n]
+        return (exact[0], True) if exact else (hits[0][1], False)
+    symbol = re.sub(r"[^A-Z0-9&-]", "", raw)
+    return (f"{symbol}.NS", False) if symbol else (None, False)
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def _yahoo_search(query):
+    resp = requests.get(
+        "https://query1.finance.yahoo.com/v1/finance/search",
+        params={"q": query, "quotesCount": 8, "newsCount": 0, "listsCount": 0},
+        headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+    resp.raise_for_status()
+    return resp.json().get("quotes", [])
+
 def search_ticker_live(query):
     """Live company-name → ticker search using Yahoo Finance's public search
     endpoint. Returns a list of (label, ticker) for NSE/BSE-listed equities.
@@ -1868,14 +1957,7 @@ def search_ticker_live(query):
     if not query or len(query.strip()) < 2:
         return []
     try:
-        resp = requests.get(
-            "https://query1.finance.yahoo.com/v1/finance/search",
-            params={"q": query.strip(), "quotesCount": 8, "newsCount": 0, "listsCount": 0},
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=5,
-        )
-        resp.raise_for_status()
-        quotes = resp.json().get("quotes", [])
+        quotes = _yahoo_search(query.strip())
     except Exception:
         return []
 
@@ -1890,36 +1972,43 @@ def search_ticker_live(query):
     return results
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _stock_data(ticker, period):
+    stock = yf.Ticker(ticker)
+    df = stock.history(period=period)
+    df = df.dropna(subset=["Close"]) if not df.empty else df
+    if df.empty:
+        raise LookupError(ticker)
+    return df, stock.info or {}
+
 def fetch_stock_data_cached(ticker, period):
-    """Cached wrapper around yfinance so repeated analyses / reruns within
-    15 minutes don't re-hit Yahoo and trigger rate limiting.
-    Returns (df, info, error_message)."""
+    """(df, info, error_message). Successes are cached for 15 minutes; failures are
+    not cached, so trying again really does try again."""
+    ticker = RENAMED.get(ticker, ticker)
     try:
-        stock = yf.Ticker(ticker)
-        df_raw = stock.history(period=period)
-        info = stock.info
-        if df_raw.empty:
-            return None, None, f'No data for "{ticker}". Check the symbol or try again in a minute.'
-        return df_raw, info, None
+        df, info = _stock_data(ticker, period)
+        return df, info, None
+    except LookupError:
+        return None, None, f'No data for "{ticker}". Check the symbol or try again in a minute.'
     except Exception as e:
-        msg = str(e)
-        if "Too Many Requests" in msg or "rate limit" in msg.lower() or "429" in msg:
-            return None, None, "Yahoo Finance is rate-limiting requests right now. Please wait 30-60 seconds and try again — results are cached for 15 minutes once fetched successfully, so this shouldn't repeat often."
-        return None, None, msg[:200]
+        _log.warning("Price fetch failed for %s", ticker, exc_info=True)
+        msg = f"{type(e).__name__} {e}"
+        if "Too Many Requests" in msg or "rate" in msg.lower() or "429" in msg:
+            return None, None, "Yahoo Finance is limiting requests right now. Please wait 30-60 seconds and try again."
+        return None, None, "Price data could not be fetched. Please try again in a moment."
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _last_close(ticker):
+    close = yf.Ticker(ticker).history(period="5d")["Close"].dropna()
+    if close.empty:
+        raise LookupError(ticker)
+    return float(close.iloc[-1])
 
 def quick_ltp(ticker):
-    """Fast, lightweight current-price fetch — just the last close price,
-    reusing the same 15-min cache as full analysis, but WITHOUT running
-    technical/fundamental scoring, news, or dividend history. Used to
-    populate Current Value right at import time, since waiting for a
-    full 'Analyze Portfolio' run just to see a live price is unnecessary
-    overhead. Returns 0.0 on failure (caller falls back gracefully)."""
+    """Latest close only (no company info, so it is fast). 0.0 when unavailable."""
     try:
-        df_raw, _info, err = fetch_stock_data_cached(ticker, "5d")
-        if err or df_raw is None or df_raw.empty:
-            return 0.0
-        return float(df_raw["Close"].iloc[-1])
+        return _last_close(RENAMED.get(ticker, ticker))
     except Exception:
+        _log.info("No price for %s", ticker, exc_info=True)
         return 0.0
 
 
@@ -1928,13 +2017,18 @@ def refresh_current_values(stocks):
     quick live-price fetch per ticker — called right after import so
     Current Value and Net Worth are accurate immediately, not only after
     a full manual Analyze run."""
-    for s in stocks:
-        ltp = quick_ltp(s.get("ticker", ""))
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    ctx = get_script_run_ctx()
+    def price(t):
+        add_script_run_ctx(ctx=ctx)
+        return quick_ltp(t)
+    with ThreadPoolExecutor(4) as pool:            # a few at a time, to stay under rate limits
+        prices = list(pool.map(price, [s.get("ticker", "") for s in stocks]))
+    for s, ltp in zip(stocks, prices):
         if ltp > 0:
-            qty = s.get("qty", 0)
             s["ltp"] = round(ltp, 2)
-            s["market_value"] = round(qty * ltp, 2)
-            s["pnl_broker"] = round(s["market_value"] - s.get("invested", 0), 2)
+            s["market_value"] = round(num(s.get("qty")) * ltp, 2)
+            s["pnl_broker"] = round(s["market_value"] - num(s.get("invested")), 2)
     return stocks
 
 
@@ -1947,8 +2041,6 @@ def parse_master_template(file_bytes, fname):
     Template columns:
     Stock Name | ISIN | Total Qty | Avg Price | LTP | Invested Value | Market Value | P&L | P&L %
     """
-    import traceback as _tb
-
     def _safe_float(series_row, col):
         """Extract float from pandas Series — handles NaN, strings with commas/₹."""
         if col is None:
@@ -2065,21 +2157,25 @@ def parse_master_template(file_bytes, fname):
             ltp = _safe_float(row, col_ltp)
             inv = _safe_float(row, col_inv) or round(qty * avg, 2)
             mkt = _safe_float(row, col_mkt) or (round(ltp * qty, 2) if ltp else 0.0)
-            pnl = _safe_float(row, col_pnl) or round(mkt - inv, 2)
+            pnl = _safe_float(row, col_pnl) or (round(mkt - inv, 2) if mkt else 0.0)
 
             # A row with no qty AND no avg AND no invested value is useless
             if qty == 0.0 and avg == 0.0 and inv == 0.0:
                 skipped += 1
                 continue
 
-            ticker = resolve_ticker(name) or (re.sub(r'[^A-Z0-9]', '', name.upper()) + ".NS")
-
-            qty_int = max(1, int(round(qty))) if qty > 0 else 1
+            isin = _safe_str(row, col_isin)
+            ticker, certain = resolve_ticker(name, isin)
+            if not ticker or qty <= 0:
+                skipped += 1
+                continue
 
             portfolio.append({
                 "ticker":       ticker,
                 "name":         name,
-                "qty":          qty_int,
+                "isin":         isin,
+                "ticker_check": not certain,
+                "qty":          clean_qty(qty),
                 "buy_price":    round(avg, 2),
                 "invested":     round(inv, 2),
                 "market_value": round(mkt, 2),
@@ -2101,7 +2197,7 @@ def parse_master_template(file_bytes, fname):
 
         return portfolio, None
 
-    except Exception as e:
+    except Exception:
         _log.error("Broker/portfolio file parse failed", exc_info=True)
         return None, "Couldn't read that file. Please check it is an unmodified broker export or the EQUITEX template."
 
@@ -2168,7 +2264,7 @@ def parse_zerodha_holdings(file_bytes):
                 "ticker": ticker,
                 "name": clean_sym,
                 "isin": isin,
-                "qty": max(1, int(round(qty))),
+                "qty": clean_qty(qty),
                 "buy_price": round(avg, 2),
                 "invested": invested,
                 "market_value": round(qty * prev_close, 2) if prev_close else invested,
@@ -2184,8 +2280,9 @@ def parse_zerodha_holdings(file_bytes):
         note = f" ({skipped_bonds} bond/SGB row(s) skipped — not supported)" if skipped_bonds else ""
         return portfolio, None if not note else ("__WARN__" + note)
 
-    except Exception as e:
-        return None, f"Could not parse Zerodha file: {str(e)[:300]}"
+    except Exception:
+        _log.error("Zerodha file parse failed", exc_info=True)
+        return None, "Couldn't read that Zerodha file. Please upload the original export."
 
 
 def parse_angel_broking_holdings(file_bytes):
@@ -2229,15 +2326,9 @@ def parse_angel_broking_holdings(file_bytes):
                 continue
 
             name = str(name_raw).strip()
-            # Angel's Company Name is often abbreviated (e.g. "Samvardh. Mothe.")
-            # — try the offline known-companies map first, then live search.
-            ticker = resolve_ticker(name)
-            if not ticker or "." not in ticker:
-                matches = search_ticker_live(name)
-                if matches:
-                    ticker = matches[0][1]
-                else:
-                    ticker = re.sub(r'[^A-Z0-9]', '', name.upper()) + ".NS"
+            ticker, certain = resolve_ticker(name, isin)
+            if not ticker:
+                continue
 
             invested = round(qty * avg, 2)
 
@@ -2245,7 +2336,8 @@ def parse_angel_broking_holdings(file_bytes):
                 "ticker": ticker,
                 "name": name,
                 "isin": isin,
-                "qty": max(1, int(round(qty))),
+                "ticker_check": not certain,
+                "qty": clean_qty(qty),
                 "buy_price": round(avg, 2),
                 "invested": invested,
                 "market_value": round(qty * ltp, 2) if ltp else invested,
@@ -2259,8 +2351,9 @@ def parse_angel_broking_holdings(file_bytes):
             return None, "No holdings found in the Angel One file."
         return portfolio, None
 
-    except Exception as e:
-        return None, f"Could not parse Angel One file: {str(e)[:300]}"
+    except Exception:
+        _log.error("Angel One file parse failed", exc_info=True)
+        return None, "Couldn't read that Angel One file. Please upload the original export."
 
 
 def parse_broker_file(file_bytes, fname, broker_hint="auto"):
@@ -2298,21 +2391,21 @@ def parse_broker_file(file_bytes, fname, broker_hint="auto"):
 # ─────────────────────────────────────────────
 def holding_decision(r):
     sc = r.get("score_100", 50)
-    action = "BUY" if sc >= 70 else ("HOLD" if sc >= 50 else "AVOID")
+    action = decision_for(sc)
     color  = {"BUY":"#00c87a","HOLD":"#ffb000","AVOID":"#ff3b5c"}.get(action,"#ffb000")
     return {"action": action, "color": color, "score_100": sc}
 
 def concentration_risk(results):
     alerts = []
-    total_val = sum(r.get("market_value", r.get("invested",0)) for r in results)
+    total_val = sum(holding_value(r) for r in results)
     if not total_val: return alerts
     sector_map = {}
     for r in results:
         sec = r.get("sector","N/A")
-        val = r.get("market_value", r.get("invested",0))
+        val = holding_value(r)
         sector_map[sec] = sector_map.get(sec,0) + val
     for r in results:
-        alloc = r.get("market_value", r.get("invested",0)) / total_val * 100
+        alloc = holding_value(r) / total_val * 100
         if alloc > 20:
             alerts.append({"msg": f"{r['name']} is {alloc:.1f}% of portfolio — consider trimming"})
     for sec, val in sector_map.items():
@@ -2320,6 +2413,45 @@ def concentration_risk(results):
         if alloc > 35:
             alerts.append({"msg": f"{sec} sector is {alloc:.1f}% of portfolio — heavily concentrated"})
     return alerts
+
+def market_cap_label(info):
+    """Approximate SEBI/AMFI size bands (AMFI revises the exact cut-offs twice a year)."""
+    cap = num(info.get("marketCap"))
+    if not cap: return "N/A"
+    return "Large Cap" if cap >= 1e12 else "Mid Cap" if cap >= 3.3e11 else "Small Cap"
+
+def score_stock(ticker):
+    """THE score. Used by both the portfolio analysis and the Analyzer, always on
+    2 years of prices, so a stock gets the same score and signal everywhere."""
+    df_raw, info, err = fetch_stock_data_cached(ticker, "2y")
+    if err:
+        return {"error": err}
+    df = compute_indicators(df_raw.copy())
+    tech_s, tech_r, tech_w = technical_score(df, info)
+    fund_s, fund_r, fund_w = fundamental_score(info)
+    screener = fetch_screener_data(ticker)
+    peer_s, peer_r, peer_w, peer_details = peer_comparison_score(ticker, info, screener)
+    hist_s, hist_r, hist_w = historical_pattern_score(df, info)
+    promoter_pct = screener.get("promoter_pct")
+    if promoter_pct is None:
+        promoter_pct = num(info.get("heldPercentInsiders")) * 100
+    prom_s = 15 if promoter_pct >= 55 else (11 if promoter_pct >= 40 else (6 if promoter_pct >= 25 else 4))
+    inst_pct = num(info.get("heldPercentInstitutions")) * 100
+    fii_s = 15 if inst_pct >= 30 else (9 if inst_pct >= 15 else 4)
+    # 20 technical + 25 fundamental + 15 promoter + 15 institutions + 15 peers + 10 history = 100
+    score_100 = min(100, int(tech_s / 5 * 20 + fund_s / 5 * 25 + prom_s + fii_s + peer_s + hist_s))
+    price = float(df["Close"].iloc[-1])
+    cagr, proj_3y = compute_projection(info, tech_s, fund_s, price)
+    return {
+        "error": None, "df": df, "info": info, "price": price, "cmp": price,
+        "tech_s": tech_s, "tech_r": tech_r, "tech_w": tech_w, "tech_reasons": tech_r, "tech_warnings": tech_w,
+        "fund_s": fund_s, "fund_r": fund_r, "fund_w": fund_w, "fund_reasons": fund_r, "fund_warnings": fund_w,
+        "screener": screener, "peer_s": peer_s, "peer_r": peer_r, "peer_w": peer_w, "peer_details": peer_details,
+        "hist_s": hist_s, "hist_r": hist_r, "hist_w": hist_w,
+        "prom_s": prom_s, "fii_s": fii_s, "promoter_pct": promoter_pct, "inst_pct": inst_pct,
+        "score_100": score_100, "score_10": round(score_100 / 10, 1), "decision": decision_for(score_100),
+        "cagr": cagr, "proj_3y": proj_3y, "bp": compute_buy_plan(df, info),
+    }
 
 def analyze_single_portfolio_stock(stock_item):
     ticker    = stock_item.get("ticker","")
@@ -2332,32 +2464,23 @@ def analyze_single_portfolio_stock(stock_item):
         "ticker":ticker,"name":name,"qty":qty,"buy_price":buy_price,"invested":invested,
         "market_value":stock_item.get("market_value",0),"pnl_broker":stock_item.get("pnl_broker",0),
         "sector":"N/A","market_cap_type":"N/A",
-        "score_10":5,"score_100":50,"tech_s":2.5,"fund_s":2.5,
+        "score_10":0,"score_100":0,"tech_s":0,"fund_s":0,
         "tech_reasons":[],"tech_warnings":[],"fund_reasons":[],"fund_warnings":[],
-        "cmp":0,"pnl_pct":0,"pnl_abs":0,"decision":"HOLD","decision_color":"#ffb000",
+        "cmp":0,"pnl_pct":0,"pnl_abs":0,"decision":"N/A","decision_color":"#7a90a8",
         "pe":None,"roe":None,"de":None,"rev_growth":None,
         "df":None,"info":{},"error":None,"cagr":10,"bp":{},
         "headlines":[],"sent_label":"Neutral","div_data":None,
     }
     try:
-        df_raw, info, fetch_err = fetch_stock_data_cached(ticker, "2y")
-        if fetch_err:
-            result["error"] = fetch_err
+        scored = score_stock(ticker)
+        if scored["error"]:
+            result["error"] = scored["error"]
             return result
-
-        df = compute_indicators(df_raw.copy())
-        tech_s, tech_r, tech_w = technical_score(df, info)
-        fund_s, fund_r, fund_w = fundamental_score(info)
-        score_10  = min(round(tech_s + fund_s), 10)
-        score_100 = score_10 * 10
-
-        cmp     = float(df["Close"].iloc[-1])
+        info = scored["info"]
+        result.update(scored)
+        cmp     = scored["cmp"]
         pnl_abs = (cmp - buy_price) * qty if buy_price > 0 else 0
         pnl_pct = ((cmp - buy_price) / buy_price * 100) if buy_price > 0 else 0
-        decision = "BUY" if score_100 >= 70 else ("HOLD" if score_100 >= 50 else "AVOID")
-
-        cagr, _ = compute_projection(info, tech_s, fund_s, cmp)
-        bp      = compute_buy_plan(df, info)
         headlines = fetch_news(ticker, safe_get(info.get("longName"), name))
         _, sent_label = analyze_sentiment(headlines)
 
@@ -2366,24 +2489,19 @@ def analyze_single_portfolio_stock(stock_item):
 
         result.update({
             "sector":       safe_get(info.get("sector"),"N/A"),
-            "market_cap_type": "Large Cap" if safe_get(info.get("marketCap"),0)>2e10 else "Mid Cap" if safe_get(info.get("marketCap"),0)>5e9 else "Small Cap",
-            "score_10":score_10,"score_100":score_100,
-            "tech_s":tech_s,"fund_s":fund_s,
-            "tech_reasons":tech_r,"tech_warnings":tech_w,
-            "fund_reasons":fund_r,"fund_warnings":fund_w,
-            "cmp":cmp,"pnl_pct":pnl_pct,"pnl_abs":pnl_abs,
-            "market_value":cmp*qty,"decision":decision,
-            "decision_color":{"BUY":"#00c87a","HOLD":"#ffb000","AVOID":"#ff3b5c"}.get(decision,"#ffb000"),
+            "market_cap_type": market_cap_label(info),
+            "pnl_pct":pnl_pct,"pnl_abs":pnl_abs,"market_value":cmp*qty,
+            "decision_color":{"BUY":"#00c87a","HOLD":"#ffb000","AVOID":"#ff3b5c"}[scored["decision"]],
             "pe":safe_get(info.get("trailingPE")),
             "roe":safe_get(info.get("returnOnEquity")),
             "de":safe_get(info.get("debtToEquity")),
             "rev_growth":safe_get(info.get("revenueGrowth")),
-            "df":df,"info":info,"cagr":cagr,"bp":bp,
             "headlines":headlines,"sent_label":sent_label,
             "div_data":div_data,
         })
-    except Exception as e:
-        result["error"] = str(e)[:200]
+    except Exception:
+        _log.error("Analysis failed for %s", ticker, exc_info=True)
+        result["error"] = "Analysis failed for this stock."
     return result
 
 def generate_excel_report(results):
@@ -2448,7 +2566,7 @@ def render_navbar():
 
             def _pf_label(i):
                 pf  = portfolios[i]
-                pv  = pf.get("pnl_pct", 0) or 0
+                pv  = portfolio_totals(pf.get("stocks", []))[3]
                 tone = "green" if pv >= 0 else "red"
                 pstr = f"+{pv:.1f}%" if pv >= 0 else f"\u2212{abs(pv):.1f}%"
                 return f"{_md_safe(pf['name'][:16])}  \u00b7  {len(pf.get('stocks', []))} stk  \u00b7  :{tone}[{pstr}]"
@@ -2532,7 +2650,7 @@ def render_add_portfolio_modal():
     )
 
     if uploaded:
-        st.markdown(f'<div class="ok-block">✅ File ready: <b>{uploaded.name}</b></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="ok-block">✅ File ready: <b>{_esc(uploaded.name)}</b></div>', unsafe_allow_html=True)
 
     # Download master template button
     master_df = pd.DataFrame(columns=["Stock Name","ISIN","Total Qty","Avg Price","LTP","Invested Value","Market Value","P&L","P&L %"])
@@ -2573,8 +2691,9 @@ def render_add_portfolio_modal():
                         parse_error = err
                     else:
                         stocks = parsed or []
-                except Exception as e:
-                    parse_error = str(e)
+                except Exception:
+                    _log.error("Import failed", exc_info=True)
+                    parse_error = "that file could not be read."
 
             if parse_error:
                 st.error(f"❌ Could not parse file: {parse_error}")
@@ -2602,10 +2721,10 @@ def render_add_portfolio_modal():
             st.session_state.active_portfolio_idx = len(st.session_state.portfolios) - 1
             st.session_state.show_add_portfolio = False
             for k in ["new_pf_name","new_pf_holder","new_pf_color","new_pf_file"]: st.session_state.pop(k, None)
-            save_portfolios()  # persist to the logged-in user's Supabase row
-            st.success(f"✅ Portfolio '{pf_name}' created with {len(stocks)} stocks!")
+            if save_portfolios():
+                notify(f"Portfolio '{pf_name.strip()}' created with {len(stocks)} stocks.", "success")
             if parse_warning:
-                st.info(f"ℹ️ {parse_warning}")
+                notify(parse_warning, "info")
             st.rerun()
 
     st.markdown("---")
@@ -2623,14 +2742,7 @@ def render_stock_summary_block(portfolios):
         all_results.extend(pf.get("results",[]))
         all_stocks.extend(pf.get("stocks",[]))
 
-    total_invested = sum(s.get("invested",0) for s in all_stocks) or sum(r.get("invested",0) for r in all_results)
-    # Prefer live market_value already on each stock (set at import time
-    # and refreshed by Analyze) so these numbers are correct immediately
-    # after upload, not only after a full manual Analyze run.
-    stocks_mkt_sum = sum(s.get("market_value",0) for s in all_stocks)
-    total_mkt      = stocks_mkt_sum if stocks_mkt_sum > 0 else sum(r.get("market_value",0) for r in all_results)
-    total_pnl      = total_mkt - total_invested if total_mkt > 0 else sum(s.get("pnl_broker",0) for s in all_stocks)
-    total_pnl_pct  = (total_pnl / total_invested * 100) if total_invested > 0 else 0
+    total_invested, total_mkt, total_pnl, total_pnl_pct, unpriced = portfolio_totals(all_stocks)
     total_stocks   = sum(len(pf.get("stocks",[])) for pf in portfolios)
     buy_count      = sum(1 for r in all_results if r.get("decision")=="BUY")
     total_div_rcvd = sum(r.get("div_data",{}).get("total_received",0) for r in all_results if r.get("div_data"))
@@ -2639,9 +2751,9 @@ def render_stock_summary_block(portfolios):
     tiles = [
         ("TOTAL INVESTED", fmt_inr(total_invested), f"{total_stocks} stocks", "blue"),
         ("CURRENT VALUE",  fmt_inr(total_mkt) if total_mkt>0 else "—", f"{len(portfolios)} portfolios", "cyan"),
-        ("TOTAL P&L",      (f"+{fmt_inr(total_pnl)}" if total_pnl>=0 else fmt_inr(total_pnl)), f"{total_pnl_pct:+.1f}% overall", "green" if total_pnl>=0 else "red"),
+        ("TOTAL P&L",      money(total_pnl, signed=True), f"{total_pnl_pct:+.1f}% overall", "green" if total_pnl>=0 else "red"),
         ("BUY SIGNALS",    str(buy_count), f"{buy_count}/{total_stocks} stocks", "green"),
-        ("DIV INCOME (3Y)", fmt_inr(total_div_rcvd) if total_div_rcvd>0 else "—", "total dividends rcvd", "amber"),
+        ("DIV INCOME (3Y)", fmt_inr(total_div_rcvd) if total_div_rcvd>0 else "—", "if held throughout", "amber"),
     ]
     for col,(lbl,val,sub,accent) in zip([c1,c2,c3,c4,c5],tiles):
         with col:
@@ -2653,27 +2765,25 @@ def render_stock_summary_block(portfolios):
 
     st.markdown("<br>", unsafe_allow_html=True)
 
+    unpriced_note(unpriced)
     if len(portfolios) > 1:
-        cmp_cols = st.columns(min(len(portfolios),4))
+        cmp_cols = [c for _ in range(0, len(portfolios), 4) for c in st.columns(4)]
         for i,(pf,col) in enumerate(zip(portfolios,cmp_cols)):
             with col:
                 results = pf.get("results",[])
-                pf_inv  = sum(r.get("invested",0) for r in results) or sum(s.get("invested",0) for s in pf.get("stocks",[]))
-                pf_mkt  = sum(r.get("market_value",0) for r in results)
-                pf_pnl  = pf_mkt - pf_inv if pf_mkt>0 else 0
-                pf_pnl_pct = (pf_pnl/pf_inv*100) if pf_inv>0 else 0
+                pf_inv, pf_mkt, pf_pnl, pf_pnl_pct, _ = portfolio_totals(pf.get("stocks",[]))
                 pf_buy  = sum(1 for r in results if r.get("decision")=="BUY")
                 pf_hold = sum(1 for r in results if r.get("decision")=="HOLD")
                 pf_avoid= sum(1 for r in results if r.get("decision")=="AVOID")
-                avg_score = round(np.mean([r.get("score_100",50) for r in results])) if results else "N/A"
+                avg_score = avg_score_of(results) if avg_score_of(results) is not None else "—"
                 color = pf.get("color",portfolio_color(i))
                 pnl_col = "var(--accent-green)" if pf_pnl>=0 else "var(--accent-red)"
                 st.markdown(f"""<div class="cmp-card">
                     <div class="cmp-hdr">
                         <div style="width:8px;height:8px;border-radius:50%;background:{color};"></div>
                         <div>
-                            <div class="cmp-name">{pf['name']}</div>
-                            {f'<div style="font-size:10px;color:var(--text-muted);">{pf.get("holder","")}</div>' if pf.get('holder') else ''}
+                            <div class="cmp-name">{_esc(pf['name'])}</div>
+                            {f'<div style="font-size:10px;color:var(--text-muted);">{_esc(pf.get("holder",""))}</div>' if pf.get('holder') else ''}
                         </div>
                         <div style="margin-left:auto;font-family:var(--font-mono,'IBM Plex Mono',monospace);font-size:9px;color:var(--text-muted);">{len(pf.get('stocks',[]))} STOCKS</div>
                     </div>
@@ -2713,9 +2823,9 @@ def render_stock_summary_block(portfolios):
             rows_html += f"""<tr>
                 <td><div style="display:flex;align-items:center;gap:6px;">
                     <div style="width:6px;height:6px;border-radius:50%;background:{color};"></div>
-                    <span style="font-family:var(--font-mono,'IBM Plex Mono',monospace);font-size:9px;color:var(--text-muted);">{pf['name'][:10]}</span>
+                    <span style="font-family:var(--font-mono,'IBM Plex Mono',monospace);font-size:9px;color:var(--text-muted);">{_esc(pf['name'][:10])}</span>
                 </div></td>
-                <td><div style="font-weight:600;">{r['name'][:22]}</div></td>
+                <td><div style="font-weight:600;">{_esc(r['name'][:22])}</div></td>
                 <td class="mono">₹{r.get('cmp',0):,.0f}</td>
                 <td class="mono" style="color:{pnl_c};">{pnl_s}</td>
                 <td>{score_bar_html(sc)}</td>
@@ -2745,7 +2855,7 @@ def page_overview():
         <div style="padding:0 0 16px;">
             <div style="font-family:'Fraunces',serif;font-size:24px;font-weight:600;color:var(--text-primary);">YOUR PORTFOLIOS</div>
             <div style="font-family:var(--font-mono,'IBM Plex Mono',monospace);font-size:10px;color:var(--text-muted);margin-top:2px;">
-                {len(portfolios)} PORTFOLIO{'S' if len(portfolios)!=1 else ''} · LAST UPDATED {datetime.now().strftime('%d %b %Y %H:%M')}
+                {len(portfolios)} PORTFOLIO{'S' if len(portfolios)!=1 else ''} · AS OF {datetime.now().strftime('%d %b %Y %H:%M')}
             </div>
         </div>""", unsafe_allow_html=True)
     with col_a:
@@ -2776,6 +2886,50 @@ def page_overview():
 # ─────────────────────────────────────────────
 # PORTFOLIO TAB
 # ─────────────────────────────────────────────
+def render_ticker_check(pf, pf_idx):
+    """Lets the user confirm guessed tickers, and re-check ones saved by older versions."""
+    doubtful = [i for i, s in enumerate(pf["stocks"]) if s.get("ticker_check")]
+    with st.expander(f"⚠️ Check {len(doubtful)} ticker(s)" if doubtful else "Check or correct tickers", expanded=bool(doubtful)):
+        if doubtful:
+            st.caption("We couldn't match these companies with certainty. Please confirm or correct each ticker.")
+        else:
+            st.caption("Use this if a company shows the wrong price.")
+        rows = doubtful or list(range(len(pf["stocks"])))
+        i = st.selectbox("Stock", rows, key=f"tc_sel_{pf_idx}",
+                         format_func=lambda k: f"{pf['stocks'][k]['name']} — {pf['stocks'][k]['ticker']}") if rows else None
+        if i is None:
+            return
+        stock = pf["stocks"][i]
+        new = st.text_input("Ticker", value=stock["ticker"], key=f"tc_val_{pf_idx}_{i}_{stock['ticker']}")
+        c1, c2, _ = st.columns([1, 1, 2])
+        def reset(st_):
+            st_.update({"ltp": 0, "market_value": 0, "pnl_broker": 0})
+        with c1:
+            if st.button("Confirm ticker", key=f"tc_ok_{pf_idx}", type="primary", width='stretch') and new.strip():
+                t = new.strip().upper()
+                if t != stock["ticker"]:
+                    stock["ticker"] = t if t.endswith((".NS", ".BO")) else t + ".NS"
+                    reset(stock)
+                stock["ticker_check"] = False
+                refresh_current_values([stock])
+                pf["results"] = []; pf["analyzed"] = False
+                save_portfolios(); st.rerun()
+        with c2:
+            if st.button("Re-match all", key=f"tc_all_{pf_idx}", width='stretch',
+                         help="Matches every stock again by ISIN and company name. Only certain matches are changed."):
+                changed = []
+                for s_ in pf["stocks"]:
+                    t, certain = resolve_ticker(s_["name"], s_.get("isin", ""))
+                    if certain:
+                        s_["ticker_check"] = False
+                        if t != RENAMED.get(s_["ticker"], s_["ticker"]):
+                            changed.append(f"{s_['name']}: {s_['ticker']} → {t}")
+                            s_["ticker"] = t; reset(s_)
+                refresh_current_values([s_ for s_ in pf["stocks"] if not has_price(s_)])
+                pf["results"] = []; pf["analyzed"] = False
+                notify("Corrected: " + "; ".join(changed) if changed else "No corrections were needed.", "info")
+                save_portfolios(); st.rerun()
+
 def render_portfolio_tab(pf, pf_idx):
     stocks  = pf.get("stocks",[])
     results = pf.get("results",[])
@@ -2784,24 +2938,22 @@ def render_portfolio_tab(pf, pf_idx):
     col_info = st.container()
     col_btns = st.container()
     with col_info:
-        total_inv        = sum(s_.get("invested", 0) for s_ in stocks)
-        total_pnl_broker = sum(s_.get("pnl_broker", 0) for s_ in stocks)
-        total_value      = sum(s_.get("market_value", 0) for s_ in stocks) or (total_inv + total_pnl_broker)
-        pnl_pct          = (total_pnl_broker / total_inv * 100) if total_inv else 0
+        total_inv, total_value, total_pnl, pnl_pct, unpriced = portfolio_totals(stocks)
         holder = pf.get("holder", "").strip()
         holder_html = f'<span class="eq-pf-holder">\u00b7 {_esc(holder)}</span>' if holder else ""
         st.markdown(
             f'<div class="eq-pf-head"><span class="eq-dot" style="background:{_esc(color)}"></span>'
             f'<span class="eq-pf-name">{_esc(pf.get("name",""))}</span>{holder_html}</div>',
             unsafe_allow_html=True)
-        tone = "pos" if total_pnl_broker >= 0 else "neg"
-        sign = "+" if total_pnl_broker >= 0 else "\u2212"
+        tone = "pos" if total_pnl >= 0 else "neg"
+        sign = "+" if total_pnl >= 0 else "\u2212"
         stat_cards([
             ("Holdings",       f"{len(stocks)}",                    "",                                  ""),
-            ("Invested",       f"\u20b9{total_inv:,.0f}",           "",                                  ""),
-            ("Current value",  f"\u20b9{total_value:,.0f}",         "",                                  ""),
-            ("Broker P&L",     f"{sign}\u20b9{abs(total_pnl_broker):,.0f}", f"{sign}{abs(pnl_pct):.1f}%", tone),
+            ("Invested",       money(total_inv),           "",                                  ""),
+            ("Current value",  money(total_value),         "",                                  ""),
+            ("P&L",            money(total_pnl, signed=True), f"{sign}{abs(pnl_pct):.1f}%", tone),
         ])
+        unpriced_note(unpriced)
     with col_btns:
         bc1,bc2,bc3,bc4,bc5 = st.columns(5)
         with bc1:
@@ -2812,18 +2964,35 @@ def render_portfolio_tab(pf, pf_idx):
                 st.session_state[f"show_import_stocks_{pf_idx}"] = True
         with bc3:
             if st.button("Load sample", icon=":material/layers:", key=f"sample_{pf_idx}", width='stretch'):
-                pf["stocks"] = DEFAULT_PORTFOLIO.copy()
-                pf["results"] = []; pf["analyzed"] = False
-                save_portfolios()
-                st.rerun()
+                st.session_state[f"confirm_replace_{pf_idx}"] = "sample"
         with bc4:
             if st.button("Clear", icon=":material/backspace:", key=f"clear_{pf_idx}", width='stretch'):
-                pf["stocks"] = []; pf["results"] = []; pf["analyzed"] = False
-                save_portfolios()
-                st.rerun()
+                st.session_state[f"confirm_replace_{pf_idx}"] = "clear"
         with bc5:
             if st.button("Delete", icon=":material/delete:", key=f"del_pf_{pf_idx}", type="secondary", width='stretch'):
                 st.session_state[f"confirm_del_{pf_idx}"] = True
+
+    action = st.session_state.get(f"confirm_replace_{pf_idx}")
+    if action:
+        if stocks:
+            st.warning(f"This removes the {len(stocks)} holdings now in this portfolio"
+                       + (" and loads sample data instead." if action == "sample" else ".") + " This cannot be undone.")
+        else:
+            st.info("Load sample holdings into this portfolio?" if action == "sample" else "This portfolio is already empty.")
+        ra, rb, _ = st.columns([1,1,3])
+        with ra:
+            if st.button("Yes, continue", key=f"yes_replace_{pf_idx}", type="primary"):
+                pf["stocks"] = [dict(d) for d in DEFAULT_PORTFOLIO] if action == "sample" else []
+                pf["results"] = []; pf["analyzed"] = False
+                if action == "sample":
+                    refresh_current_values(pf["stocks"])
+                st.session_state.pop(f"confirm_replace_{pf_idx}", None)
+                save_portfolios()
+                st.rerun()
+        with rb:
+            if st.button("Cancel", key=f"no_replace_{pf_idx}"):
+                st.session_state.pop(f"confirm_replace_{pf_idx}", None)
+                st.rerun()
 
     # Delete confirmation
     if st.session_state.get(f"confirm_del_{pf_idx}"):
@@ -2878,13 +3047,14 @@ def render_portfolio_tab(pf, pf_idx):
                                         new_stocks = refresh_current_values(new_stocks)
                                 pf["stocks"].extend(new_stocks)
                                 pf["results"] = []; pf["analyzed"] = False
-                                save_portfolios()
+                                if save_portfolios():
+                                    notify(f"Imported {len(new_stocks)} stocks into '{pf['name']}'.", "success")
+                                if warn: notify(warn, "info")
                                 st.session_state[f"show_import_stocks_{pf_idx}"] = False
-                                st.success(f"✅ Imported {len(new_stocks)} stocks into '{pf['name']}'.")
-                                if warn: st.info(f"ℹ️ {warn}")
                                 st.rerun()
-                        except Exception as e:
-                            st.error(f"❌ Could not import: {str(e)[:300]}")
+                        except Exception:
+                            _log.error("Import failed", exc_info=True)
+                            st.error("❌ That file could not be imported. Please check it and try again.")
             with ic2:
                 if st.button("✕ Cancel", key=f"cancel_import_{pf_idx}"):
                     st.session_state[f"show_import_stocks_{pf_idx}"] = False
@@ -2895,8 +3065,8 @@ def render_portfolio_tab(pf, pf_idx):
             ac1,ac2,ac3,ac4,ac5 = st.columns([2,2,1,1,1])
             with ac1: new_tick = st.text_input("Ticker (.NS)", placeholder="RELIANCE.NS", key=f"nt_{pf_idx}")
             with ac2: new_nm   = st.text_input("Name", placeholder="Reliance Industries", key=f"nn_{pf_idx}")
-            with ac3: new_qt   = st.number_input("Qty", min_value=1, value=10, key=f"nq_{pf_idx}")
-            with ac4: new_pr   = st.number_input("Avg Price ₹", min_value=1.0, value=100.0, key=f"np_{pf_idx}")
+            with ac3: new_qt   = st.number_input("Qty", min_value=0.001, value=10.0, step=1.0, format="%g", key=f"nq_{pf_idx}")
+            with ac4: new_pr   = st.number_input("Avg Price ₹", min_value=0.01, value=100.0, key=f"np_{pf_idx}")
             with ac5:
                 st.markdown("<br>", unsafe_allow_html=True)
                 if st.button("Add", key=f"do_add_{pf_idx}"):
@@ -2904,9 +3074,10 @@ def render_portfolio_tab(pf, pf_idx):
                         inv = new_qt * new_pr
                         pf["stocks"].append({
                             "ticker":new_tick.strip().upper(),"name":new_nm or new_tick,
-                            "qty":new_qt,"buy_price":new_pr,"invested":inv,
+                            "qty":clean_qty(new_qt),"buy_price":new_pr,"invested":inv,
                             "market_value":0,"pnl_broker":0,"sector":"N/A","ltp":0,"market_cap_type":"N/A",
                         })
+                        refresh_current_values(pf["stocks"][-1:])
                         pf["results"] = []; pf["analyzed"] = False
                         st.session_state[f"show_add_stock_{pf_idx}"] = False
                         save_portfolios()
@@ -2918,30 +3089,32 @@ def render_portfolio_tab(pf, pf_idx):
 
     rows_html = ""
     for s in stocks:
-        pnl_b = s.get("pnl_broker",0)
+        pnl_b = holding_value(s) - num(s.get("invested"))
         pc = "#00c87a" if pnl_b >= 0 else "#ff3b5c"
         cur_val = s.get("market_value", 0)
         rows_html += f"""<tr>
-            <td><div style="font-weight:600;">{s['name'][:25]}</div></td>
-            <td class="mono" style="color:var(--text-muted);">{s['ticker']}</td>
+            <td><div style="font-weight:600;">{_esc(s['name'][:25])}{' ⚠️' if s.get('ticker_check') else ''}</div></td>
+            <td class="mono" style="color:var(--text-muted);">{_esc(s['ticker'])}</td>
             <td class="mono">{s['qty']}</td>
-            <td class="mono">₹{s['buy_price']:,.1f}</td>
-            <td class="mono">₹{s.get('invested',0):,.0f}</td>
-            <td class="mono">{f"₹{cur_val:,.0f}" if cur_val else "—"}</td>
-            <td class="mono" style="color:{pc};">₹{pnl_b:+,.0f}</td>
+            <td class="mono">{'••••••' if _values_hidden() else f"₹{s['buy_price']:,.1f}"}</td>
+            <td class="mono">{money(s.get('invested',0))}</td>
+            <td class="mono">{money(cur_val) if cur_val else "—"}</td>
+            <td class="mono" style="color:{pc};">{money(pnl_b, signed=True) if has_price(s) else "—"}</td>
         </tr>"""
 
     st.markdown(f"""<div class="t-card">
         <div class="t-card-header">
             <div class="t-card-title">
                 <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:{color};margin-right:8px;"></span>
-                {pf['name'].upper()} — {len(stocks)} HOLDINGS
+                {_esc(pf['name'].upper())} — {len(stocks)} HOLDINGS
             </div>
         </div>
         <table class="t-table"><thead><tr>
-            <th>Company</th><th>Ticker</th><th>Qty</th><th>Avg Price</th><th>Invested</th><th>Current Value</th><th>Broker P&L</th>
+            <th>Company</th><th>Ticker</th><th>Qty</th><th>Avg Price</th><th>Invested</th><th>Current Value</th><th>P&L</th>
         </tr></thead><tbody>{rows_html}</tbody></table>
     </div>""", unsafe_allow_html=True)
+
+    render_ticker_check(pf, pf_idx)
 
     if not pf.get("analyzed") or not results:
         st.markdown("<br>", unsafe_allow_html=True)
@@ -2960,7 +3133,7 @@ def render_portfolio_tab(pf, pf_idx):
             # (st.progress cannot be called from ThreadPoolExecutor threads)
             for i, item in enumerate(stocks):
                 status.markdown(
-                    f'<div class="info-block">🔄 Analyzing <b>{item.get("name", item["ticker"])}</b> '
+                    f'<div class="info-block">🔄 Analyzing <b>{_esc(item.get("name", item["ticker"]))}</b> '
                     f'({i+1}/{total})…</div>',
                     unsafe_allow_html=True
                 )
@@ -2982,10 +3155,10 @@ def render_portfolio_tab(pf, pf_idx):
                     s["market_value"] = round(r.get("market_value", 0), 2)
                     s["ltp"] = round(r.get("cmp", 0), 2)
                     s["pnl_broker"] = round(r.get("market_value", 0) - s.get("invested", 0), 2)
-            pf_inv = sum(r.get("invested", 0) for r in analyzed)
-            pf_mkt = sum(r.get("market_value", 0) for r in analyzed)
-            if pf_inv > 0 and pf_mkt > 0:
-                pf["pnl_pct"] = (pf_mkt - pf_inv) / pf_inv * 100
+            pf["pnl_pct"] = portfolio_totals(pf["stocks"])[3]
+            failed = [r["name"] for r in analyzed if r.get("error")]
+            if failed:
+                notify(f"No analysis for: {', '.join(failed[:8])}. {next(r['error'] for r in analyzed if r.get('error'))}")
             save_portfolios()
             st.rerun()
     else:
@@ -2998,21 +3171,18 @@ def render_portfolio_results(results, pf, pf_idx):
     if not results: return
     color = pf.get("color", portfolio_color(pf_idx))
 
-    total_inv  = sum(r.get("invested",0) for r in results)
-    total_mkt  = sum(r.get("market_value",0) for r in results)
-    total_pnl  = total_mkt - total_inv
-    total_pnl_pct = (total_pnl / total_inv * 100) if total_inv > 0 else 0
+    total_inv, total_mkt, total_pnl, total_pnl_pct, _ = portfolio_totals(results)
     buy_c  = sum(1 for r in results if r.get("decision")=="BUY")
     hold_c = sum(1 for r in results if r.get("decision")=="HOLD")
     avoid_c= sum(1 for r in results if r.get("decision")=="AVOID")
-    avg_score = round(np.mean([r.get("score_100",50) for r in results]))
+    avg_score = avg_score_of(results) or 0
     total_div = sum(r.get("div_data",{}).get("total_received",0) for r in results if r.get("div_data"))
 
     c1,c2,c3,c4,c5 = st.columns(5)
     summary = [
         ("INVESTED",     fmt_inr(total_inv),  f"{len(results)} holdings", "blue"),
         ("CURRENT VALUE",fmt_inr(total_mkt),  "live prices",              "cyan"),
-        ("TOTAL P&L",    (f"+{fmt_inr(total_pnl)}" if total_pnl>=0 else fmt_inr(total_pnl)), f"{total_pnl_pct:+.1f}%", "green" if total_pnl>=0 else "red"),
+        ("TOTAL P&L",    money(total_pnl, signed=True), f"{total_pnl_pct:+.1f}%", "green" if total_pnl>=0 else "red"),
         ("AVG SCORE",    f"{avg_score}/100",   "portfolio quality",        "blue"),
         ("DIV INCOME 3Y",fmt_inr(total_div) if total_div>0 else "—", f"{buy_c}B·{hold_c}H·{avoid_c}A", "amber"),
     ]
@@ -3064,10 +3234,10 @@ def render_portfolio_results(results, pf, pf_idx):
                     border-radius:8px;padding:10px 16px;margin-bottom:6px;display:flex;align-items:center;gap:16px;">
                   <div style="width:36px;height:36px;background:linear-gradient(135deg,#1a2338,#2e4060);border-radius:6px;
                     display:flex;align-items:center;justify-content:center;font-family:'DM Mono',monospace;
-                    font-size:11px;font-weight:700;color:#a8b8cc;flex-shrink:0;">{ticker.replace('.NS','').replace('.BO','')[:4]}</div>
+                    font-size:11px;font-weight:700;color:#a8b8cc;flex-shrink:0;">{_esc(ticker.replace('.NS','').replace('.BO','')[:4])}</div>
                   <div style="flex:1;min-width:0;">
-                    <div style="font-size:13px;font-weight:600;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{r['name'][:26]}</div>
-                    <div style="font-family:'DM Mono',monospace;font-size:9px;color:#5a7090;">{r.get('sector','N/A')} · {ticker}</div>
+                    <div style="font-size:13px;font-weight:600;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{_esc(r['name'][:26])}</div>
+                    <div style="font-family:'DM Mono',monospace;font-size:9px;color:#5a7090;">{_esc(r.get('sector','N/A'))} · {_esc(ticker)}</div>
                   </div>
                   <div style="text-align:right;flex-shrink:0;">
                     <div style="font-family:'DM Mono',monospace;font-size:13px;font-weight:600;color:#e2e8f0;">₹{r.get('cmp',0):,.0f}</div>
@@ -3105,7 +3275,7 @@ def render_portfolio_results(results, pf, pf_idx):
                         try:
                             existing["commentary"] = generate_commentary(
                                 r.get("info", {}), r["df"], r.get("tech_s", 0), r.get("fund_s", 0),
-                                r.get("score_100", 50) / 10, r.get("cagr", 10),
+                                r.get("score_100", 0), r.get("cagr", 10),
                                 r.get("bp", {}), r.get("sent_label", "Neutral")
                             )
                         except Exception:
@@ -3113,22 +3283,21 @@ def render_portfolio_results(results, pf, pf_idx):
                     else:
                         existing["commentary"] = "Re-run analysis for full commentary."
                     st.session_state.az_ticker = ticker
-                    st.session_state.az_period = "2y"
                     st.session_state.az_result = existing
-                    st.session_state.main_nav  = NAV_LABELS[1]
+                    notify(f"{r.get('name', ticker)} is ready in the Analyzer tab.", "info")
                     st.rerun()
 
         alerts = concentration_risk(results)
         if alerts:
             for a in alerts:
-                st.markdown(f'<div class="warn-block">⚠️ {a["msg"]}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="warn-block">⚠️ {_esc(a["msg"])}</div>', unsafe_allow_html=True)
 
     with col_side:
         # Sector donut
         sector_map = {}
         for r in results:
             sec = r.get("sector","N/A")
-            val = r.get("market_value", r.get("invested",0))
+            val = holding_value(r)
             sector_map[sec] = sector_map.get(sec,0) + val
         total_val = sum(sector_map.values()) or 1
         sec_colors = ["#0090ff","#00c87a","#ffb000","#ff3b5c","#a855f7","#00d4ff"]
@@ -3140,7 +3309,7 @@ def render_portfolio_results(results, pf, pf_idx):
             running += pct_val*3.6
             legend_html += f"""<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;font-size:10px;">
                 <div style="width:7px;height:7px;border-radius:1px;background:{c};flex-shrink:0;"></div>
-                <span style="color:#7a90a8;flex:1;">{sec[:14]}</span>
+                <span style="color:#7a90a8;flex:1;">{_esc(str(sec)[:14])}</span>
                 <span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);">{pct_val:.0f}%</span>
             </div>"""
         conic = ",".join(conic_parts)
@@ -3149,8 +3318,8 @@ def render_portfolio_results(results, pf, pf_idx):
             <div class="t-card-header"><div class="t-card-title">SECTOR ALLOCATION</div></div>
             <div style="padding:16px;text-align:center;">
                 <div style="width:90px;height:90px;border-radius:50%;background:conic-gradient({conic});margin:0 auto 12px;position:relative;">
-                    <div style="position:absolute;width:52px;height:52px;background:#131920;border-radius:50%;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;flex-direction:column;">
-                        <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:12px;font-weight:700;color:#e8edf2;">{len(results)}</div>
+                    <div style="position:absolute;width:52px;height:52px;background:var(--bg-card);border-radius:50%;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;flex-direction:column;">
+                        <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:12px;font-weight:700;color:var(--text-primary);">{len(results)}</div>
                         <div style="font-size:8px;color:var(--text-muted);">stks</div>
                     </div>
                 </div>
@@ -3161,8 +3330,8 @@ def render_portfolio_results(results, pf, pf_idx):
         # Key signals
         avg_pe  = np.mean([r.get("pe") for r in results if r.get("pe")]) if any(r.get("pe") for r in results) else None
         avg_roe = np.mean([r.get("roe") for r in results if r.get("roe")]) if any(r.get("roe") for r in results) else None
-        div_payers = sum(1 for r in results if r.get("div_data",{}).get("consistency")!="NO_DIV")
-        consistent_payers = sum(1 for r in results if r.get("div_data",{}).get("consistency")=="CONSISTENT")
+        div_payers = sum(1 for r in results if (r.get("div_data") or {}).get("consistency","NO_DIV")!="NO_DIV")
+        consistent_payers = sum(1 for r in results if (r.get("div_data") or {}).get("consistency")=="CONSISTENT")
 
         st.markdown(f"""<div class="t-card">
             <div class="t-card-header"><div class="t-card-title">KEY SIGNALS</div></div>
@@ -3212,21 +3381,21 @@ def render_deep_stock(r):
         st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:4px;padding:16px 20px;margin-bottom:16px;display:flex;align-items:center;gap:16px;">
             <div style="width:44px;height:44px;background:linear-gradient(135deg,#0090ff,#00d4ff);border-radius:4px;
                 display:flex;align-items:center;justify-content:center;font-family:var(--font-mono,'Fira Code',monospace);font-size:14px;font-weight:700;color:white;">
-                {r['ticker'][:2]}
+                {_esc(r['ticker'][:2])}
             </div>
             <div style="flex:1;">
-                <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:10px;color:#0090ff;letter-spacing:1px;">{r['ticker']}</div>
-                <div style="font-size:16px;font-weight:700;color:#e8edf2;">{r['name']}</div>
-                <div style="font-size:10px;color:var(--text-muted);">{r.get('sector','N/A')} · {r.get('market_cap_type','N/A')}</div>
+                <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:10px;color:#0090ff;letter-spacing:1px;">{_esc(r['ticker'])}</div>
+                <div style="font-size:16px;font-weight:700;color:var(--text-primary);">{_esc(r['name'])}</div>
+                <div style="font-size:10px;color:var(--text-muted);">{_esc(r.get('sector','N/A'))} · {r.get('market_cap_type','N/A')}</div>
             </div>
             <div style="display:flex;align-items:center;gap:20px;">
                 <div>
                     <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);letter-spacing:1px;">SCORE</div>
-                    <div style="display:flex;align-items:center;gap:8px;">{grade}<span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:22px;font-weight:700;color:#e8edf2;">{sc}<span style="font-size:12px;color:var(--text-muted);">/100</span></span></div>
+                    <div style="display:flex;align-items:center;gap:8px;">{grade}<span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:22px;font-weight:700;color:var(--text-primary);">{sc}<span style="font-size:12px;color:var(--text-muted);">/100</span></span></div>
                 </div>
                 <div style="text-align:right;">
                     <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);">CMP</div>
-                    <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:20px;font-weight:700;color:#e8edf2;">₹{r.get('cmp',0):,.0f}</div>
+                    <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:20px;font-weight:700;color:var(--text-primary);">₹{r.get('cmp',0):,.0f}</div>
                     <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:11px;color:{pnl_col};">{pnl_str} from buy</div>
                 </div>
                 <span style="background:{dec_col};color:white;font-family:var(--font-mono,'Fira Code',monospace);font-size:11px;font-weight:700;padding:6px 14px;border-radius:2px;letter-spacing:1px;">{dec}</span>
@@ -3278,14 +3447,9 @@ def render_deep_stock(r):
             st.markdown('<div class="sec-hdr" style="margin-top:12px;">LATEST NEWS</div>', unsafe_allow_html=True)
             with st.container(border=True):
                 for h in headlines[:4]:
-                    hl = h.lower()
-                    pos_c = sum(1 for w in POSITIVE_WORDS if w in hl)
-                    neg_c = sum(1 for w in NEGATIVE_WORDS if w in hl)
-                    if pos_c > neg_c: sent_html = '<span class="sent-pos">POSITIVE</span>'
-                    elif neg_c > pos_c: sent_html = '<span class="sent-neg">NEGATIVE</span>'
-                    else: sent_html = '<span class="sent-neu">NEUTRAL</span>'
+                    sent_html = headline_tag(h)
                     st.markdown(f"""<div class="news-item">
-                        <div class="news-headline">{h[:120]}</div>
+                        <div class="news-headline">{_esc(h[:120])}</div>
                         <div class="news-meta">{sent_html}</div>
                     </div>""", unsafe_allow_html=True)
 
@@ -3303,104 +3467,59 @@ def page_analyzer():
 
     # ── Persistent state so switching tabs doesn't wipe the result ──
     if "az_ticker"  not in st.session_state: st.session_state.az_ticker  = ""
-    if "az_period"  not in st.session_state: st.session_state.az_period  = "3y"
     if "az_result"  not in st.session_state: st.session_state.az_result  = None
     if "az_query"   not in st.session_state: st.session_state.az_query   = ""
 
-    c1,c2,c3 = st.columns([3,1,1])
+    ss = st.session_state
+    c1, c2 = st.columns([4,1])
     with c1:
-        query_input = st.text_input(
-            "Search company or ticker",
-            value=st.session_state.az_query,
-            placeholder="e.g. Reliance, HDFC Bank, TCS.NS…",
-            label_visibility="collapsed",
-            key="analyzer_query"
-        )
+        query_input = st.text_input("Search company or ticker", placeholder="e.g. Reliance, HDFC Bank, TCS.NS…",
+                                    label_visibility="collapsed", key="analyzer_query")
     with c2:
-        period = st.selectbox("Period", [
-            "3mo","6mo","1y","2y","3y","5y"
-        ], index=2, label_visibility="collapsed", key="analyzer_period_sel")
-    with c3:
         do_search = st.button("🔍 Search", width='stretch', key="do_search")
 
-    resolved_ticker = None
-    if query_input.strip():
-        # Already looks like a real ticker (has .NS/.BO or is all-caps short code) → skip live search
-        qu = query_input.strip().upper()
-        if qu.endswith(".NS") or qu.endswith(".BO"):
-            resolved_ticker = qu
-        elif do_search or query_input != st.session_state.az_query:
-            st.session_state.az_query = query_input
+    q = query_input.strip()
+    new_search = bool(q) and (do_search or q != ss.az_query)
+    if new_search:
+        ss.az_query = q
+        qu = q.upper()
+        if qu.endswith((".NS", ".BO")):
+            ss.az_matches = [(qu, qu)]
+        else:
             with st.spinner("Searching NSE/BSE…"):
-                matches = search_ticker_live(query_input.strip())
-            if not matches:
-                # Fall back to the offline known-companies map / heuristic guess
-                fallback = resolve_ticker(query_input)
-                if fallback:
-                    st.markdown(f'<div class="info-block">No live match found — trying best guess: <b>{fallback}</b></div>', unsafe_allow_html=True)
-                    resolved_ticker = fallback
-                else:
-                    st.markdown('<div class="warn-block">⚠️ No matching NSE/BSE company found. Try a shorter or different name.</div>', unsafe_allow_html=True)
-            else:
-                labels = [m[0] for m in matches]
-                picked = st.selectbox("Select the company", labels, key="analyzer_pick")
-                resolved_ticker = dict(matches)[picked] if picked in labels else matches[0][1]
+                ss.az_matches = search_ticker_live(q)
+                if not ss.az_matches:
+                    guess, certain = resolve_ticker(q)
+                    ss.az_matches = [(guess if certain else f"{guess} (best guess)", guess)] if guess else []
+        if not ss.az_matches:
+            st.markdown('<div class="warn-block">⚠️ No matching NSE/BSE company found. Try a shorter or different name.</div>', unsafe_allow_html=True)
 
-    do_analyze = resolved_ticker is not None and (do_search or resolved_ticker != st.session_state.az_ticker)
+    matches, target = ss.get("az_matches", []), None
+    if q and matches:
+        target = matches[0][1]
+        if len(matches) > 1:
+            labels = dict((t, label) for label, t in matches)
+            target = st.selectbox("Select the company", list(labels), format_func=labels.get, key=f"analyzer_pick_{ss.az_query}")
+        elif "best guess" in matches[0][0]:
+            st.markdown(f'<div class="info-block">No live match found — trying best guess: <b>{_esc(target)}</b></div>', unsafe_allow_html=True)
 
-    # Only re-fetch when we have a resolved ticker and it's new (or user re-searched)
-    if do_analyze:
-        st.session_state.az_ticker = resolved_ticker
-        st.session_state.az_period = period
-        st.session_state.az_result = None   # clear stale result
-
-        with st.spinner(f"Fetching {st.session_state.az_ticker}…"):
-            df_raw, info, err = fetch_stock_data_cached(st.session_state.az_ticker, period)
-
-        if err:
-            st.markdown(f'<div class="danger-block">❌ {err}</div>', unsafe_allow_html=True)
-            return
-
-        df          = compute_indicators(df_raw.copy())
-        tech_s, tech_r, tech_w = technical_score(df, info)
-        fund_s, fund_r, fund_w = fundamental_score(info)
-        # ── NEW: Additional sources ──
-        screener    = fetch_screener_data(st.session_state.az_ticker)
-        peer_s, peer_r, peer_w, peer_details = peer_comparison_score(st.session_state.az_ticker, info, screener)
-        hist_s, hist_r, hist_w = historical_pattern_score(df, info)
-        promoter_pct= screener.get("promoter_pct") or (safe_get(info.get("heldPercentInsiders"),0)*100)
-        prom_s = 12 if (promoter_pct or 0)>=55 else (9 if (promoter_pct or 0)>=40 else (5 if (promoter_pct or 0)>=25 else 3))
-        inst_pct = safe_get(info.get("heldPercentInstitutions"),0)*100
-        fii_s  = 8 if inst_pct>=30 else (5 if inst_pct>=15 else 2)
-        # ── Composite: tech/5→20, fund/5→25, prom→15, fii→15, peer→15, hist→10 = 100 ──
-        score_100 = min(100, int(
-            (tech_s/5)*20 + (fund_s/5)*25 + prom_s + fii_s + peer_s + hist_s
-        ))
-        total_score  = round(score_100/10, 1)
-        decision    = "BUY" if score_100 >= 72 else ("HOLD" if score_100 >= 48 else "AVOID")
-        dec_col     = {"BUY":"#00c87a","HOLD":"#ffb000","AVOID":"#ff3b5c"}.get(decision,"#ffb000")
-        price       = df["Close"].iloc[-1]
-        cagr, proj_3y = compute_projection(info, tech_s, fund_s, price)
-        bp          = compute_buy_plan(df, info)
-        company_name= safe_get(info.get("longName"), st.session_state.az_ticker)
-        headlines   = fetch_news(st.session_state.az_ticker, company_name)
-        _, sent_label = analyze_sentiment(headlines)
-        commentary  = generate_commentary(info, df, tech_s, fund_s, total_score, cagr, bp, sent_label)
-        div_data    = fetch_dividend_data(st.session_state.az_ticker)
-
-        st.session_state.az_chart_period = period
-        st.session_state.az_result = {
-            "df":df, "info":info, "tech_s":tech_s, "tech_r":tech_r, "tech_w":tech_w,
-            "fund_s":fund_s, "fund_r":fund_r, "fund_w":fund_w,
-            "screener":screener, "peer_s":peer_s, "peer_r":peer_r, "peer_w":peer_w,
-            "peer_details":peer_details, "hist_s":hist_s, "hist_r":hist_r, "hist_w":hist_w,
-            "prom_s":prom_s, "fii_s":fii_s, "promoter_pct":promoter_pct, "inst_pct":inst_pct,
-            "total_score":total_score, "score_100":score_100,
-            "decision":decision, "dec_col":dec_col, "price":price,
-            "cagr":cagr, "proj_3y":proj_3y, "bp":bp,
-            "company_name":company_name, "headlines":headlines,
-            "sent_label":sent_label, "commentary":commentary, "div_data":div_data,
-        }
+    # Analyse only when the user searched or picked something else, so a stock opened
+    # from a portfolio isn't replaced by an old search.
+    if target and (new_search or target != ss.get("az_target")):
+        ss.az_target = ss.az_ticker = target
+        ss.az_result = None
+        with st.spinner(f"Fetching {target}…"):
+            scored = score_stock(target)
+            if scored["error"]:
+                st.markdown(f'<div class="danger-block">❌ {_esc(scored["error"])}</div>', unsafe_allow_html=True)
+                return
+            info = scored["info"]
+            headlines = fetch_news(target)
+            sent_label = analyze_sentiment(headlines)[1]
+            ss.az_result = {**scored, "company_name": safe_get(info.get("longName"), target),
+                "headlines": headlines, "sent_label": sent_label, "div_data": fetch_dividend_data(target),
+                "commentary": generate_commentary(info, scored["df"], scored["tech_s"], scored["fund_s"],
+                                                  scored["score_100"], scored["cagr"], scored["bp"], sent_label)}
 
     # ── Render stored result (survives tab switches) ──
     R = st.session_state.az_result
@@ -3408,7 +3527,7 @@ def page_analyzer():
     # If result came from portfolio but has no usable data, clear it so user can re-fetch
     if R is not None and (R.get("df") is None or R.get("error")):
         err = R.get("error","")
-        st.markdown(f'<div class="warn-block">⚠️ No data available for <b>{st.session_state.az_ticker}</b>{(": " + err) if err else ""}. Click <b>Analyze</b> to fetch fresh data, or check the ticker symbol.</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="warn-block">⚠️ No data available for <b>{_esc(st.session_state.az_ticker)}</b>{(": " + _esc(err)) if err else ""}. Search for it above to try again, or check the ticker symbol.</div>', unsafe_allow_html=True)
         st.session_state.az_result = None
         return
 
@@ -3420,7 +3539,7 @@ def page_analyzer():
                 RELIANCE.NS · TCS.NS · HDFCBANK.NS · INFY.NS · BAJFINANCE.NS
             </div>
             <div style="font-family:'DM Mono',monospace;font-size:10px;color:#2e4060;margin-top:8px;">
-                or click ◆ Analyze on any stock in the Overview tab
+                or click ◆ Analyze on any analysed stock in the Stocks tab
             </div>
         </div>""", unsafe_allow_html=True)
         return
@@ -3429,7 +3548,6 @@ def page_analyzer():
     df           = R.get("df");          info        = R.get("info", {})
     tech_s       = R.get("tech_s", 0);  tech_r      = R.get("tech_r") or R.get("tech_reasons", []);  tech_w = R.get("tech_w") or R.get("tech_warnings", [])
     fund_s       = R.get("fund_s", 0);  fund_r      = R.get("fund_r") or R.get("fund_reasons", []);  fund_w = R.get("fund_w") or R.get("fund_warnings", [])
-    total_score  = R.get("total_score", R.get("score_10", 5))
     score_100    = R.get("score_100", 50)
     decision     = R.get("decision", "HOLD")
     dec_col      = R.get("dec_col", {"BUY":"#3ecf8e","HOLD":"#c9a84c","AVOID":"#e05252"}.get(decision,"#c9a84c"))
@@ -3454,19 +3572,19 @@ def page_analyzer():
         </div>
         <div style="flex:1;">
             <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:10px;color:#0090ff;letter-spacing:2px;">{safe_get(info.get('symbol'),ticker)} · {safe_get(info.get('exchange'),'NSE')}</div>
-            <div style="font-size:20px;font-weight:700;color:#e8edf2;">{company_name}</div>
+            <div style="font-size:20px;font-weight:700;color:var(--text-primary);">{_esc(company_name)}</div>
             <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);">{safe_get(info.get('sector'),'N/A')} · {safe_get(info.get('industry'),'N/A')}</div>
         </div>
         <div style="display:flex;align-items:center;gap:24px;">
             <div>
                 <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);letter-spacing:1.5px;">SCORE</div>
                 <div style="display:flex;align-items:center;gap:8px;margin-top:4px;">{grade}
-                    <span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:26px;font-weight:700;color:#e8edf2;">{score_100}<span style="font-size:13px;color:var(--text-muted);">/100</span></span>
+                    <span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:26px;font-weight:700;color:var(--text-primary);">{score_100}<span style="font-size:13px;color:var(--text-muted);">/100</span></span>
                 </div>
             </div>
             <div style="text-align:right;">
                 <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);letter-spacing:1.5px;">LAST PRICE</div>
-                <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:28px;font-weight:700;color:#e8edf2;margin-top:4px;">₹{price:,.2f}</div>
+                <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:28px;font-weight:700;color:var(--text-primary);margin-top:4px;">₹{price:,.2f}</div>
             </div>
             <span style="background:{dec_col};color:white;font-family:var(--font-mono,'Fira Code',monospace);font-size:13px;font-weight:700;padding:10px 20px;border-radius:2px;letter-spacing:1.5px;">{decision}</span>
         </div>
@@ -3496,7 +3614,7 @@ def page_analyzer():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    tab1,tab2,tab3,tab4,tab5,tab6,tab7 = st.tabs(["📈 Chart","◈ 7-Source Score","⊕ Peer Compare","💰 Dividends","📍 Buy Plan","📰 News","🧠 Analysis"])
+    tab1,tab2,tab3,tab4,tab5,tab6,tab7 = st.tabs(["📈 Chart","◈ Score","⊕ Peer Compare","💰 Dividends","📍 Buy Plan","📰 News","🧠 Analysis"])
 
     with tab1:
         if df is None or df.empty:
@@ -3505,11 +3623,7 @@ def page_analyzer():
             # ── Chart controls ────────────────────────────────
             cc1,cc2,cc3,cc4 = st.columns([2,2,2,2])
             with cc1:
-                chart_tf = st.selectbox("Timeframe", [
-                    "1mo","3mo","6mo","1y","2y","3y","5y"
-                ], index=["1mo","3mo","6mo","1y","2y","3y","5y"].index(
-                    st.session_state.get("az_chart_period","1y") if st.session_state.get("az_chart_period","1y") in ["1mo","3mo","6mo","1y","2y","3y","5y"] else "1y"
-                ), key="chart_tf")
+                chart_tf = st.selectbox("Timeframe", ["1mo","3mo","6mo","1y","2y","3y","5y"], index=3, key="chart_tf")
             with cc2:
                 term_view = st.selectbox("View", [
                     "All Indicators","Short Term (3mo)","Mid Term (1y)","Long Term (3y+)"
@@ -3520,10 +3634,14 @@ def page_analyzer():
                 show_sr  = st.checkbox("🎯 Support/Resistance", value=True, key="chart_sr")
 
             # Re-slice df by selected timeframe
-            import datetime as _dt2
             tf_days = {"1mo":30,"3mo":90,"6mo":180,"1y":365,"2y":730,"3y":1095,"5y":1825}
             days_back = tf_days.get(chart_tf, 365)
-            df_view = df.iloc[-min(days_back, len(df)):]
+            df_full = df
+            if days_back > 700:                    # scoring uses 2 years; longer charts need more
+                longer, _, err5 = fetch_stock_data_cached(ticker, "5y")
+                if not err5:
+                    df_full = compute_indicators(longer.copy())
+            df_view = df_full[df_full.index >= df_full.index[-1] - pd.Timedelta(days=days_back)]
 
             # Build enhanced chart
             st.plotly_chart(
@@ -3618,10 +3736,10 @@ def page_analyzer():
         prom_s     = R.get("prom_s",0);  fii_s  = R.get("fii_s",0)
         prom_pct   = R.get("promoter_pct",0); inst   = R.get("inst_pct",0)
         t20  = int((tech_s/5)*20);  f25 = int((fund_s/5)*25)
-        st.markdown(f'<div class="sec-hdr">7-SOURCE COMPOSITE SCORE: {score_100}/100 — {decision}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="sec-hdr">COMPOSITE SCORE: {score_100}/100 — {decision}</div>', unsafe_allow_html=True)
         sources = [
             ("NSE/BSE Technical",  t20,  20, "#4a9eff",  tech_r,  tech_w),
-            ("Screener Fundamental",f25, 25, "#3ecf8e",  fund_r,  fund_w),
+            ("Fundamentals",f25, 25, "#3ecf8e",  fund_r,  fund_w),
             ("Promoter Holding",   prom_s,15,"#c9a84c",  [f"Promoter: {prom_pct:.1f}%" if prom_pct else "Data unavailable"],[]),
             ("FII / DII Inst.",    fii_s, 15,"#2dd4bf",  [f"Institutional: {inst:.1f}%" if inst else "Data unavailable"],[]),
             ("Peer Comparison",    peer_s,15,"#a78bfa",  peer_r,  peer_w),
@@ -3664,7 +3782,7 @@ def page_analyzer():
             self_roe = R.get("screener",{}).get("roe") or safe_get(info.get("returnOnEquity"))
             self_sg  = safe_get(info.get("revenueGrowth"))
             rows_html = f"""<tr style="background:rgba(201,168,76,0.06);border-left:3px solid #c9a84c;">
-              <td style="padding:10px 16px;font-weight:600;color:#e8c96e;">{company_name[:22]} ★</td>
+              <td style="padding:10px 16px;font-weight:600;color:#e8c96e;">{_esc(company_name[:22])} ★</td>
               <td style="padding:10px 16px;font-family:'DM Mono',monospace;color:#e8c96e;">{f"{self_pe:.1f}x" if self_pe else "—"}</td>
               <td style="padding:10px 16px;font-family:'DM Mono',monospace;color:#e8c96e;">{pct(self_roe) if self_roe else "—"}</td>
               <td style="padding:10px 16px;font-family:'DM Mono',monospace;color:#e8c96e;">{pct(self_sg) if self_sg is not None else "—"}</td>
@@ -3672,7 +3790,7 @@ def page_analyzer():
             for p in peer_details:
                 r1y_c = "#3ecf8e" if (p.get("r1y") or 0)>=0 else "#e05252"
                 rows_html += f"""<tr>
-                  <td style="padding:10px 16px;color:#a8b8cc;">{p.get("name",p["ticker"])[:22]}</td>
+                  <td style="padding:10px 16px;color:#a8b8cc;">{_esc(p.get("name",p["ticker"])[:22])}</td>
                   <td style="padding:10px 16px;font-family:'DM Mono',monospace;">{f"{p['pe']:.1f}x" if p.get("pe") else "—"}</td>
                   <td style="padding:10px 16px;font-family:'DM Mono',monospace;">{pct(p.get("roe")) if p.get("roe") else "—"}</td>
                   <td style="padding:10px 16px;font-family:'DM Mono',monospace;color:{r1y_c};">{f"{(p.get('r1y') or 0)*100:+.0f}%" }</td>
@@ -3693,7 +3811,8 @@ def page_analyzer():
             st.markdown('<div class="warn-block">No peer data available for this ticker.</div>', unsafe_allow_html=True)
 
     with tab4:
-        st.markdown(render_dividend_section(div_data), unsafe_allow_html=True)
+        if div_data:
+            st.markdown(render_dividend_section(div_data), unsafe_allow_html=True)
 
     with tab5:
         bp_c1,bp_c2 = st.columns(2)
@@ -3711,20 +3830,20 @@ def page_analyzer():
                 </div>""", unsafe_allow_html=True)
             st.markdown(f'<div class="warn-block">⚠️ STOP LOSS: ₹{bp["stop_loss"]} (2× ATR of ₹{bp["atr"]})</div>', unsafe_allow_html=True)
         with bp_c2:
-            st.markdown('<div class="sec-hdr">3-YEAR PROJECTION</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sec-hdr">3-YEAR ILLUSTRATION</div>', unsafe_allow_html=True)
             st.markdown(f"""<div class="t-card">
                 <div style="padding:20px;">
-                    <div class="stat-label">EXPECTED CAGR</div>
+                    <div class="stat-label">ILLUSTRATIVE CAGR</div>
                     <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:44px;font-weight:700;color:#0090ff;margin:8px 0;">{cagr}%</div>
-                    <div class="stat-sub">Conservatively blended estimate</div>
+                    <div class="stat-sub">Rule-of-thumb rate from P/E, ROE, growth and trend — not a forecast</div>
                     <hr class="t-divider">
                     <div style="display:flex;justify-content:space-between;align-items:flex-end;">
                         <div>
                             <div class="stat-label">CURRENT PRICE</div>
-                            <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:18px;color:#e8edf2;">₹{price:,.2f}</div>
+                            <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:18px;color:var(--text-primary);">₹{price:,.2f}</div>
                         </div>
                         <div style="text-align:right;">
-                            <div class="stat-label">3Y TARGET</div>
+                            <div class="stat-label">3Y AT THAT RATE</div>
                             <div style="font-family:var(--font-mono,'Fira Code',monospace);font-size:26px;font-weight:700;color:#00c87a;">₹{proj_3y:,.0f}</div>
                             <div class="stat-sub">by {datetime.now().year+3}</div>
                         </div>
@@ -3737,29 +3856,26 @@ def page_analyzer():
         st.markdown(f"""<div class="stat-tile" style="border-top-color:{sent_col};margin-bottom:16px;">
             <div class="stat-label">OVERALL SENTIMENT</div>
             <div style="font-size:20px;font-weight:700;color:{sent_col};margin-top:8px;">{sent_label.upper()}</div>
-            <div class="stat-sub">Based on recent news flow analysis</div>
+            <div class="stat-sub">Counts positive and negative words in recent headlines</div>
         </div>""", unsafe_allow_html=True)
         with st.container(border=True):
+            if not headlines:
+                st.info("No recent headlines were found for this stock.")
             for h in headlines:
-                hl = h.lower()
-                pc = sum(1 for w in POSITIVE_WORDS if w in hl)
-                nc = sum(1 for w in NEGATIVE_WORDS if w in hl)
-                if pc > nc: st_html = '<span class="sent-pos">POSITIVE</span>'
-                elif nc > pc: st_html = '<span class="sent-neg">NEGATIVE</span>'
-                else: st_html = '<span class="sent-neu">NEUTRAL</span>'
+                st_html = headline_tag(h)
                 st.markdown(f"""<div class="news-item">
-                    <div class="news-headline">{h}</div>
+                    <div class="news-headline">{_esc(h)}</div>
                     <div class="news-meta">{st_html}</div>
                 </div>""", unsafe_allow_html=True)
 
     with tab7:
-        st.markdown('<div class="sec-hdr">EXPERT ANALYSIS</div>', unsafe_allow_html=True)
-        safe_commentary = (commentary or "Analysis not available.").replace(chr(10), "<br>")
+        st.markdown('<div class="sec-hdr">AUTOMATED SUMMARY</div>', unsafe_allow_html=True)
+        safe_commentary = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", _esc(commentary or "Analysis not available.")).replace(chr(10), "<br>")
         st.markdown(f'<div class="info-block" style="font-size:13px;line-height:1.8;">{safe_commentary}</div>', unsafe_allow_html=True)
         desc = safe_get(info.get("longBusinessSummary"))
         if desc:
             st.markdown('<div class="sec-hdr" style="margin-top:20px;">COMPANY OVERVIEW</div>', unsafe_allow_html=True)
-            safe_desc = desc[:2000].replace("<", "&lt;").replace(">", "&gt;")
+            safe_desc = _esc(desc[:2000])
             st.markdown(f'<div class="info-block" style="font-size:12px;line-height:1.7;color:#a8b8cc;">{safe_desc}</div>', unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
@@ -3777,21 +3893,18 @@ def page_compare():
         st.markdown('<div class="warn-block">No portfolios yet. Add a portfolio first.</div>', unsafe_allow_html=True)
         return
 
-    cols = st.columns(min(len(portfolios),3))
-    best_pnl = max((pf.get("pnl_pct",0) for pf in portfolios), default=0)
+    cols = [c for _ in range(0, len(portfolios), 3) for c in st.columns(3)]
+    best_pnl = max((portfolio_totals(pf.get("stocks",[]))[3] for pf in portfolios), default=0)
 
     for i,(pf,col) in enumerate(zip(portfolios,cols)):
         with col:
             results = pf.get("results",[])
             stocks  = pf.get("stocks",[])
-            pf_inv  = sum(r.get("invested",0) for r in results) or sum(s.get("invested",0) for s in stocks)
-            pf_mkt  = sum(r.get("market_value",0) for r in results)
-            pf_pnl  = pf_mkt - pf_inv if pf_mkt > 0 else 0
-            pf_pnl_pct = (pf_pnl/pf_inv*100) if pf_inv>0 else 0
+            pf_inv, pf_mkt, pf_pnl, pf_pnl_pct, _ = portfolio_totals(stocks)
             buy_c   = sum(1 for r in results if r.get("decision")=="BUY")
             hold_c  = sum(1 for r in results if r.get("decision")=="HOLD")
             avoid_c = sum(1 for r in results if r.get("decision")=="AVOID")
-            avg_score = round(np.mean([r.get("score_100",50) for r in results])) if results else "—"
+            avg_score = avg_score_of(results) if avg_score_of(results) is not None else "—"
             avg_roe   = np.mean([r.get("roe") for r in results if r.get("roe")]) if any(r.get("roe") for r in results) else None
             total_div = sum(r.get("div_data",{}).get("total_received",0) for r in results if r.get("div_data"))
             color   = pf.get("color",portfolio_color(i))
@@ -3803,15 +3916,15 @@ def page_compare():
                 <div class="cmp-hdr" style="{'background:rgba(0,200,122,0.06);' if is_best else ''}">
                     <div style="width:9px;height:9px;border-radius:50%;background:{color};"></div>
                     <div>
-                        <div class="cmp-name">{pf['name']}</div>
-                        {f'<div style="font-size:10px;color:var(--text-muted);">{pf.get("holder","")}</div>' if pf.get('holder') else ''}
+                        <div class="cmp-name">{_esc(pf['name'])}</div>
+                        {f'<div style="font-size:10px;color:var(--text-muted);">{_esc(pf.get("holder",""))}</div>' if pf.get('holder') else ''}
                     </div>
                     {'<div style="background:rgba(0,200,122,0.15);color:#00c87a;font-family:\'Fira Code\',monospace;font-size:9px;font-weight:700;padding:2px 7px;border-radius:2px;margin-left:auto;">🏆 BEST</div>' if is_best else f'<div style="margin-left:auto;font-family:\'Fira Code\',monospace;font-size:9px;color:var(--text-muted);">{len(stocks)} STKS</div>'}
                 </div>
                 <div style="padding:12px 16px;">
-                    <div class="cstat"><span class="cstat-label">Invested</span><span class="cstat-val">₹{pf_inv:,.0f}</span></div>
-                    <div class="cstat"><span class="cstat-label">Current Value</span><span class="cstat-val">₹{pf_mkt:,.0f}</span></div>
-                    <div class="cstat"><span class="cstat-label">P&L</span><span class="cstat-val" style="color:{pnl_col};">₹{pf_pnl:+,.0f} ({pf_pnl_pct:+.1f}%)</span></div>
+                    <div class="cstat"><span class="cstat-label">Invested</span><span class="cstat-val">{money(pf_inv)}</span></div>
+                    <div class="cstat"><span class="cstat-label">Current Value</span><span class="cstat-val">{money(pf_mkt)}</span></div>
+                    <div class="cstat"><span class="cstat-label">P&L</span><span class="cstat-val" style="color:{pnl_col};">{money(pf_pnl, signed=True)} ({pf_pnl_pct:+.1f}%)</span></div>
                     <div class="cstat"><span class="cstat-label">Avg Score</span><span class="cstat-val">{avg_score}/100</span></div>
                     <div class="cstat"><span class="cstat-label">Avg ROE</span><span class="cstat-val">{pct(avg_roe) if avg_roe else '—'}</span></div>
                     <div class="cstat"><span class="cstat-label">Div Income 3Y</span><span class="cstat-val" style="color:#ffb000;">{fmt_inr(total_div) if total_div>0 else '—'}</span></div>
@@ -3839,9 +3952,9 @@ def page_compare():
             rows_html += f"""<tr>
                 <td><div style="display:flex;align-items:center;gap:6px;">
                     <div style="width:6px;height:6px;border-radius:50%;background:{color};"></div>
-                    <span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);">{pf['name'][:12]}</span>
+                    <span style="font-family:var(--font-mono,'Fira Code',monospace);font-size:9px;color:var(--text-muted);">{_esc(pf['name'][:12])}</span>
                 </div></td>
-                <td><div style="font-weight:600;">{r['name'][:20]}</div></td>
+                <td><div style="font-weight:600;">{_esc(r['name'][:20])}</div></td>
                 <td class="mono">₹{r.get('cmp',0):,.0f}</td>
                 <td class="mono" style="color:{pnl_col};">{pnl_s}</td>
                 <td>{score_bar_html(sc)}</td>
@@ -3873,48 +3986,16 @@ def page_dashboard():
 
     portfolios = st.session_state.get("portfolios", [])
 
-    # ── Row 1: Key numbers ────────────────────────────────────
-    all_results   = [r for pf in portfolios for r in pf.get("results", [])]
-    all_stocks    = [s for pf in portfolios for s in pf.get("stocks", [])]
-    total_invested= sum(s.get("invested",0) for s in all_stocks) or \
-                    sum(r.get("invested",0) for r in all_results)
-    # Prefer each stock's own live market_value (populated at import time
-    # and kept fresh by Analyze) over post-analysis results — this way
-    # Current Value/Net Worth is accurate immediately after upload, not
-    # only after a manual Analyze run.
-    stocks_mkt_sum = sum(s.get("market_value",0) for s in all_stocks)
-    total_mkt     = stocks_mkt_sum if stocks_mkt_sum > 0 else \
-                    (sum(r.get("market_value",0) for r in all_results) or total_invested)
-    total_pnl     = total_mkt - total_invested
-    total_stocks  = sum(len(pf.get("stocks",[])) for pf in portfolios)
-    pnl_pct       = (total_pnl/total_invested*100) if total_invested>0 else 0
-
-    # MF totals
-    mf_invested = mf_value = mf_sip = 0
-    try:
-        from mf_module import all_funds, get_store as _mgs
-        mff = all_funds(_mgs())
-        mf_invested = sum(float(f.get("invested",0) or 0) for f in mff)
-        mf_value    = sum(float(f.get("current_value",0) or f.get("invested",0) or 0) for f in mff)
-        mf_sip      = sum(float(f.get("sip",0) or 0) for f in mff)
-    except Exception:
-        pass
-
-    # Wealth totals from finance profile
-    wealth_total = loan_total = 0
-    try:
-        from finance_advisor import get_profile as _gp
-        fp = _gp()
-        wealth_total = (
-            float(fp.get("epf_balance",0) or 0) +
-            float(fp.get("nps_balance",0) or 0) +
-            sum(float(f.get("amount",0) or 0) for f in fp.get("fd_list",[])) +
-            sum(float(g.get("grams",0) or 0)*max(1,float(g.get("rate",7500) or 7500)) for g in fp.get("gold_list",[])) +
-            sum(float(r.get("current",0) or 0) for r in fp.get("re_list",[]))
-        )
-        loan_total = sum(float(l.get("outstanding",0) or 0) for l in fp.get("loan_list",[]))
-    except Exception:
-        pass
+    # ── Key numbers: all from the one shared calculation ──────
+    from finance_advisor import current_funds, get_profile, net_worth_summary
+    profile = get_profile()
+    nw = net_worth_summary(profile)
+    all_stocks = [s for pf in portfolios for s in pf.get("stocks", [])]
+    total_mkt, mf_value, wealth_total, loan_total, family_nw = nw["stocks"], nw["mf"], nw["wealth"], nw["loans"], nw["net"]
+    total_pnl = portfolio_totals(all_stocks)[2]
+    funds = current_funds(profile)
+    mf_invested = sum(num(f.get("invested")) for f in funds)
+    mf_sip = sum(num(f.get("sip")) for f in funds)
 
     # Budget snapshot
     budget_income = budget_exp = budget_sav = 0
@@ -3923,9 +4004,8 @@ def page_dashboard():
         bgt = get_month_budget(current_month_key())
         budget_income, budget_exp, budget_sav, _, _, _ = _budget_summary(bgt)
     except Exception:
-        pass
+        _log.warning("Budget snapshot unavailable", exc_info=True)
 
-    family_nw = total_mkt + mf_value + wealth_total - loan_total
     pnl_color = "var(--accent-green)" if total_pnl >= 0 else "var(--accent-red)"
 
     # ── Net worth banner ──────────────────────────────────────
@@ -4037,29 +4117,31 @@ def page_dashboard():
             protected by your login — no one else can see or restore it without your password.
         </div>""", unsafe_allow_html=True)
 
+        from equitex_store import check_backup, export_full_backup, restore_full_backup
         bcol1, bcol2 = st.columns(2)
         with bcol1:
-            from equitex_store import export_full_backup
-            st.download_button(
-                "⬇ Download Backup",
-                data=export_full_backup(),
-                file_name=f"equitex_backup_{_dt.now().strftime('%Y%m%d')}.json",
-                mime="application/json",
-                width='stretch',
-                key="dl_full_backup",
-            )
+            backup = export_full_backup()
+            if backup is None:
+                st.error("A backup can't be made right now because your data couldn't be read.")
+            else:
+                st.download_button("⬇ Download Backup", data=backup,
+                    file_name=f"equitex_backup_{_dt.now().strftime('%Y%m%d')}.json",
+                    mime="application/json", width='stretch', key="dl_full_backup")
         with bcol2:
             restore_file = st.file_uploader("Restore from backup", type=["json"],
                                              label_visibility="collapsed", key="restore_upload")
             if restore_file is not None:
-                from equitex_store import restore_full_backup
-                ok, msg = restore_full_backup(restore_file.read().decode("utf-8"))
-                if ok:
-                    st.success(msg)
-                    st.session_state._restored = False  # force reload from storage
-                    st.rerun()
+                text = restore_file.getvalue().decode("utf-8", errors="replace")
+                payload, summary = check_backup(text)
+                if payload is None:
+                    st.error(summary)
                 else:
-                    st.error(msg)
+                    st.info(f"This backup contains: {summary}")
+                    st.warning("Restoring replaces your current data with this backup.")
+                    if st.button("Restore this backup", key="restore_apply", type="primary"):
+                        ok, msg = restore_full_backup(text)
+                        notify(msg, "success" if ok else "error")
+                        st.rerun()
 
     # ── Danger zone: delete everything ─────────────────────────
     with st.expander("🗑️ Delete Profile — Full Reset"):
@@ -4071,14 +4153,11 @@ def page_dashboard():
         confirm_del = st.checkbox("I understand this deletes everything and cannot be undone", key="confirm_delete_all")
         if st.button("🗑️ Delete Everything", key="delete_all_btn", type="secondary", disabled=not confirm_del):
             from equitex_store import delete_all_data
-            delete_all_data()
-            st.session_state.portfolios   = []
-            st.session_state.fa_profile   = {}
-            st.session_state.fa_loaded    = False
-            st.session_state.mf_store     = {}
-            st.session_state._restored    = False
-            st.session_state.confirm_delete_all = False
-            st.success("✅ Everything deleted. Starting fresh.")
+            failed = delete_all_data()
+            if failed:
+                notify("Some data could not be deleted. Please try again.", "error")
+            else:
+                notify("Everything was deleted.", "success")
             st.rerun()
 
 
@@ -4127,14 +4206,12 @@ def page_portfolio():
 def page_wealth():
     """Wealth: Overview, Profile, Assets, Liabilities, Goals, Projections."""
     from finance_advisor import (
-        fa_load, get_profile, render_overview_section, render_profile_section,
+        get_profile, render_overview_section, render_profile_section,
         render_assets_section, render_liabilities_section,
         render_goals_section, render_projections_section,
         render_template_import_inner, render_wealth_holdings_section
     )
 
-    if not st.session_state.get("fa_loaded"):
-        fa_load()
     p = get_profile()
 
     eyebrow = "Family"
@@ -4172,10 +4249,8 @@ def page_budget_tab():
     page_header("Budget", "Monthly budgets \u00b7 Family dashboard")
 
     from finance_advisor import (
-        fa_load, render_budget_section, render_family_dashboard
+        render_budget_section, render_family_dashboard
     )
-    if not st.session_state.get("fa_loaded"):
-        fa_load()
 
     btabs = st.tabs(["Monthly budget", "Family dashboard"])
     with btabs[0]: render_budget_section()
@@ -4204,64 +4279,12 @@ def page_ai_advisor():
         "context", list(context_opts.keys()),
         horizontal=True, label_visibility="collapsed", key="ai_context_sel"
     )
-    ctx_key = context_opts[chosen_ctx]
 
     st.markdown('<div style="border-bottom:1px solid var(--border);margin:12px 0 16px;"></div>',
                 unsafe_allow_html=True)
 
-    # ── Build context string based on selection ───────────────
-    from finance_advisor import (
-        fa_load, get_profile, build_financial_context,
-        render_ai_advisor_section
-    )
-    if not st.session_state.get("fa_loaded"):
-        fa_load()
-
-    # Inject context key so the AI advisor section knows what to use
-    st.session_state["ai_context_key"] = ctx_key
-
-    # Augment context with stock data if needed
-    portfolios = st.session_state.get("portfolios", [])
-    if ctx_key in ("stocks", "all") and portfolios:
-        all_results = [r for pf in portfolios for r in pf.get("results", [])]
-        if all_results:
-            total_inv = sum(r.get("invested",0) for r in all_results)
-            total_mkt = sum(r.get("market_value",0) for r in all_results)
-            buy_c  = sum(1 for r in all_results if r.get("decision")=="BUY")
-            hold_c = sum(1 for r in all_results if r.get("decision")=="HOLD")
-            avoid_c= sum(1 for r in all_results if r.get("decision")=="AVOID")
-            stock_ctx = f"""
-STOCK PORTFOLIO SUMMARY:
-- Total invested: ₹{total_inv:,.0f}
-- Current value: ₹{total_mkt:,.0f}
-- P&L: ₹{total_mkt-total_inv:+,.0f} ({(total_mkt-total_inv)/max(1,total_inv)*100:+.1f}%)
-- Signals: BUY {buy_c} · HOLD {hold_c} · AVOID {avoid_c}
-- Top holdings: {", ".join(r['name'][:20] for r in sorted(all_results,key=lambda x:-x.get('market_value',0))[:5])}
-"""
-            st.session_state["ai_stock_context"] = stock_ctx
-        else:
-            st.info("💡 Analyse your stock portfolios first (Portfolio tab) to include stock signals in the AI context.")
-
-    # MF context
-    if ctx_key in ("mf", "all"):
-        try:
-            from mf_module import all_funds, get_store as _mgs
-            mff = all_funds(_mgs())
-            if mff:
-                mv  = sum(float(f.get("current_value",0) or f.get("invested",0) or 0) for f in mff)
-                mi  = sum(float(f.get("invested",0) or 0) for f in mff)
-                ms  = sum(float(f.get("sip",0) or 0) for f in mff)
-                st.session_state["ai_mf_context"] = f"""
-MUTUAL FUND SUMMARY:
-- Total MF value: ₹{mv:,.0f} (invested ₹{mi:,.0f})
-- Monthly SIP: ₹{ms:,.0f}
-- Funds: {", ".join(f.get("name","?")[:25] for f in mff[:5])}
-"""
-        except Exception:
-            pass
-
-    # Run the existing AI advisor (it reads groq key & builds finance context)
-    render_ai_advisor_section()
+    from finance_advisor import render_ai_advisor_section
+    render_ai_advisor_section(context_opts[chosen_ctx])
 
 
 # ─────────────────────────────────────────────
@@ -4277,6 +4300,7 @@ def _strip_for_storage(portfolios):
     for pf in portfolios:
         safe.append({
             "name":     pf.get("name", "Portfolio"),
+            "holder":   pf.get("holder", ""),
             "color":    pf.get("color", "#4a9eff"),
             "stocks":   pf.get("stocks", []),
             "analyzed": False,
@@ -4286,27 +4310,38 @@ def _strip_for_storage(portfolios):
     return safe
 
 def save_portfolios():
-    """Write current portfolios to the logged-in user's own row."""
+    """Write current portfolios to the logged-in user's own row. True if stored."""
     from equitex_store import save_portfolios as _store_save
     data = _strip_for_storage(st.session_state.get("portfolios", []))
-    _store_save(data)
+    return _store_save(data)
 
 def render_storage_restore():
     """Load the logged-in user's portfolios on first run of the session."""
     if st.session_state.get("_restored"):
         return
-    # First run of this session — load from the database
-    try:
-        from equitex_store import get_portfolios
-        saved = get_portfolios()
-        if saved:
-            st.session_state.portfolios = saved[:MAX_PORTFOLIOS]
-    except Exception as e:
-        st.warning("Could not load your saved portfolios. Please refresh.")
+    from equitex_store import get_portfolios
+    st.session_state.portfolios, problems = clean_portfolios(get_portfolios())
+    if problems:
+        _log.warning("Stored portfolios needed repair: %s", problems)
     st.session_state._restored = True
 
 
+def render_load_error():
+    """Shown instead of the app when saved data can't be read, so that nothing can be
+    edited (and saved) on top of missing data."""
+    st.error("Your saved data couldn't be loaded, so the app is paused to protect it. Nothing has been lost.")
+    a, b, _ = st.columns([1,1,3])
+    with a:
+        st.button("Try again", key="retry_load", type="primary", width='stretch')
+    with b:
+        if st.button("Log out", key="logout_btn_err", width='stretch'):
+            from equitex_store import sign_out
+            sign_out(); st.rerun()
+
+
 def main():
+    from equitex_store import begin_run, ensure_loaded, render_flash, render_login_gate
+    begin_run()
     defaults = {
         "portfolios": [], "active_portfolio_idx": 0,
         "show_add_portfolio": False, "main_nav": NAV_LABELS[0],
@@ -4319,14 +4354,20 @@ def main():
     inject_theme()
     _polish_css()
 
-    from equitex_store import render_login_gate
     if not render_login_gate():
+        return
+    if not ensure_loaded():
+        render_load_error()
         return
 
     render_storage_restore()
+    if _FA_AVAILABLE:
+        from finance_advisor import fa_load
+        fa_load()
 
     try:
         page = render_navbar()
+        render_flash()
 
         if st.session_state.get("show_add_portfolio"):
             render_add_portfolio_modal()

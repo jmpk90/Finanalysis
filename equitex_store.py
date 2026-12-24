@@ -20,15 +20,18 @@
 # logged-in user it belongs to, checked by Postgres on every query, not
 # just by app-level logic.
 # ═══════════════════════════════════════════════════════════════════
+import datetime
 import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import unicodedata
 import urllib.parse
 import streamlit as st
-import streamlit.components.v1 as components
+
+from equitex_core import clean_mf_store, clean_portfolios, clean_profile
 
 _log = logging.getLogger("equitex.store")
 
@@ -50,31 +53,70 @@ _COOKIE_DAYS = 30
 # another user's data (or API key) in a shared browser session.
 _KEEP_ON_RESET = {"theme", "main_nav"}
 
+# Kept when only the DATA is reloaded (after a restore, delete or save conflict).
+_KEEP_ON_RELOAD = _KEEP_ON_RESET | {"values_hidden", "groq_api_key", "_restore_tried", "_cookie_rt",
+                                    "_eq_flash", "_eq_remember"}
+
+# Failed logins per account, shared by every session of this server process, so
+# refreshing the page does not reset the counter. (Supabase's own rate limits
+# remain the backstop across restarts and multiple servers.)
+_ATTEMPTS = {}
+_ATTEMPTS_LOCK = threading.Lock()
+
+
+def _is_auth_rejection(e):
+    """True when Supabase itself rejected the credentials/session (as opposed to
+    a network problem, which must not sign anyone out)."""
+    from supabase_auth import errors as ae
+    if isinstance(e, ae.AuthApiError):
+        return 400 <= int(getattr(e, "status", 0) or 0) < 500 and getattr(e, "status", 0) != 429
+    return isinstance(e, (ae.AuthSessionMissingError, ae.AuthInvalidJwtError))
+
 
 def _get_client():
-    """One Supabase client per session, with the authenticated session
-    (if any) re-applied on every rerun."""
-    if "_sb_client" not in st.session_state:
-        from supabase import create_client
-        url = st.secrets.get("SUPABASE_URL", "")
-        key = st.secrets.get("SUPABASE_KEY", "")
-        st.session_state._sb_client = create_client(url, key)
+    """One Supabase client per session, holding that person's login.
 
-    client = st.session_state._sb_client
-    sess = st.session_state.get("_sb_session")
-    if sess:
-        try:
+    The client is primed once; afterwards get_session() is a local lookup that
+    only goes to the network when the token is about to expire."""
+    ss = st.session_state
+    if "_sb_client" not in ss:
+        from supabase import ClientOptions, create_client
+        # auto_refresh off: a background refresh would rotate the token without
+        # the login cookie ever hearing about it.
+        ss._sb_client = create_client(st.secrets.get("SUPABASE_URL", ""), st.secrets.get("SUPABASE_KEY", ""),
+                                      options=ClientOptions(auto_refresh_token=False))
+        ss._sb_primed = False
+    client, sess = ss._sb_client, ss.get("_sb_session")
+    if not sess:
+        return client
+    try:
+        if ss.get("_sb_primed"):
+            live = client.auth.get_session()
+        else:
             resp = client.auth.set_session(sess["access_token"], sess["refresh_token"])
-            # Supabase rotates refresh tokens. If it refreshed, remember the NEW pair —
-            # otherwise the next rerun would replay a used token and the session would die.
-            if resp and getattr(resp, "session", None):
-                new = {"access_token": resp.session.access_token,
-                       "refresh_token": resp.session.refresh_token}
-                if new != sess:
-                    st.session_state._sb_session = new
-        except Exception:
-            _log.warning("Could not re-apply Supabase session", exc_info=True)
+            live = resp.session if resp else None
+            ss._sb_primed = live is not None
+        if live is None:
+            ss._auth_lost = True
+        else:
+            # Supabase rotates refresh tokens: always remember the latest pair.
+            ss._sb_session = {"access_token": live.access_token, "refresh_token": live.refresh_token}
+    except Exception as e:
+        if _is_auth_rejection(e):
+            ss._auth_lost = True
+        _log.warning("Supabase session check failed", exc_info=True)
+        raise
     return client
+
+
+# ── Messages that survive st.rerun() ──────────────────────────────
+def notify(msg, kind="warning"):
+    st.session_state.setdefault("_eq_flash", []).append((kind, msg))
+
+
+def render_flash():
+    for kind, msg in st.session_state.pop("_eq_flash", []):
+        getattr(st, kind)(msg)
 
 
 def _normalise_name(profile_name):
@@ -121,27 +163,39 @@ def current_profile_name():
     return st.session_state.get("_sb_profile_name", "")
 
 
-def _lockout_remaining():
-    until = st.session_state.get("_login_locked_until", 0)
-    return max(0, int(until - time.time()))
+def _lockout_remaining(key):
+    with _ATTEMPTS_LOCK:
+        return max(0, int(_ATTEMPTS.get(key, (0, 0))[1] - time.time() + 0.999))
 
 
-def _register_failed_login():
-    n = st.session_state.get("_login_failures", 0) + 1
-    st.session_state._login_failures = n
-    if n >= _MAX_FAILED_LOGINS:
-        st.session_state._login_locked_until = time.time() + _LOCKOUT_SECONDS
-        st.session_state._login_failures = 0
+def _register_failed_login(key):
+    now = time.time()
+    with _ATTEMPTS_LOCK:
+        if len(_ATTEMPTS) > 10_000:               # bound memory
+            for k in [k for k, (_, until, seen) in _ATTEMPTS.items() if now - seen > 3600]:
+                del _ATTEMPTS[k]
+        n = _ATTEMPTS.get(key, (0, 0, 0))[0] + 1
+        if n >= _MAX_FAILED_LOGINS:
+            _ATTEMPTS[key] = (0, now + _LOCKOUT_SECONDS, now)
+        else:
+            _ATTEMPTS[key] = (n, 0, now)
 
 
-def _start_session(resp, profile_name):
+def _clear_failed_logins(key):
+    with _ATTEMPTS_LOCK:
+        _ATTEMPTS.pop(key, None)
+
+
+def _start_session(resp, profile_name, remember=True):
     # Clear anything left over from a previous user BEFORE storing the new one.
     _reset_user_state(keep_client=True)
     st.session_state._sb_session = {
         "access_token": resp.session.access_token,
         "refresh_token": resp.session.refresh_token,
     }
+    st.session_state._sb_primed = True             # signing in already primed the client
     st.session_state._sb_user_id = resp.user.id
+    st.session_state._eq_remember = bool(remember)
     st.session_state._sb_profile_name = profile_name.strip()
 
 
@@ -159,19 +213,21 @@ def _write_cookies(values, clear=False):
         val = "" if clear else urllib.parse.quote(str(v), safe="")
         age = 0 if clear else _COOKIE_DAYS * 86400
         js_lines.append(f"set('{k}','{val}',{age});")
-    components.html(
-        "<script>(function(){try{var d=window.parent.document;"
-        "var sec=window.parent.location.protocol==='https:'?'; Secure':'';"
-        "function set(k,v,a){d.cookie=k+'='+v+'; path=/; max-age='+a+'; SameSite=Lax'+sec;}"
-        + "".join(js_lines) + "}catch(e){}})();</script>",
-        height=0,
-    )
+    html = ("<script>(function(){try{var d=window.parent.document;"
+            "var sec=window.parent.location.protocol==='https:'?'; Secure':'';"
+            "function set(k,v,a){d.cookie=k+'='+v+'; path=/; max-age='+a+'; SameSite=Lax'+sec;}"
+            + "".join(js_lines) + "}catch(e){}})();</script>")
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=1)
+    else:                                          # Streamlit older than st.iframe
+        import streamlit.components.v1 as components
+        components.html(html, height=0)
 
 
 def _sync_cookie():
     """Keep the cookie in step with the current (possibly rotated) refresh token."""
     sess = st.session_state.get("_sb_session")
-    if not sess:
+    if not sess or not st.session_state.get("_eq_remember", True):
         return
     rt = sess.get("refresh_token")
     if rt and rt != st.session_state.get("_cookie_rt"):
@@ -196,13 +252,15 @@ def _try_restore_from_cookie():
                   or meta.get("profile_name") or "Member")
             _start_session(resp, pn)
             return True
-    except Exception:
+    except Exception as e:
         _log.info("Cookie session restore failed", exc_info=True)
+        if not _is_auth_rejection(e):
+            return False                      # network problem: keep the cookie for next time
     st.session_state._eq_clear_cookie = True      # stale cookie: remove it
     return False
 
 
-def sign_up(profile_name, password):
+def sign_up(profile_name, password, remember=True):
     if not profile_name or not profile_name.strip():
         return False, "Enter a profile name."
     if len(profile_name.strip()) > 40:
@@ -217,7 +275,7 @@ def sign_up(profile_name, password):
         resp = client.auth.sign_up({"email": email, "password": password,
                                     "options": {"data": {"profile_name": profile_name.strip()}}})
         if resp.session:
-            _start_session(resp, profile_name)
+            _start_session(resp, profile_name, remember)
             return True, "Profile created!"
         _log.error("Signup returned no session — is 'Confirm email' still ON in Supabase?")
         return False, "Signup is not available right now. Please contact the app owner."
@@ -229,14 +287,15 @@ def sign_up(profile_name, password):
         return False, "Could not create profile. Please try again in a moment."
 
 
-def sign_in(profile_name, password):
+def sign_in(profile_name, password, remember=True):
     if not profile_name or not password:
         return False, "Enter both profile name and password."
-    wait = _lockout_remaining()
+    key = _synth_email(profile_name)
+    wait = _lockout_remaining(key)
     if wait:
         return False, f"Too many failed attempts. Please wait {wait}s and try again."
     client = _get_client()
-    candidates = [_synth_email(profile_name)]
+    candidates = [key]
     legacy = _legacy_synth_email(profile_name)
     if legacy and legacy not in candidates:
         candidates.append(legacy)          # accounts created before the hash scheme
@@ -244,12 +303,14 @@ def sign_in(profile_name, password):
         try:
             resp = client.auth.sign_in_with_password({"email": email, "password": password})
             if resp and resp.session:
-                _start_session(resp, profile_name)
-                st.session_state._login_failures = 0
+                _start_session(resp, profile_name, remember)
+                _clear_failed_logins(key)
                 return True, "Logged in!"
-        except Exception:
-            continue
-    _register_failed_login()
+        except Exception as e:
+            if not _is_auth_rejection(e):
+                _log.error("Login could not be checked", exc_info=True)
+                return False, "Couldn't reach the login service. Please try again in a moment."
+    _register_failed_login(key)
     return False, "Incorrect profile name or password."
 
 
@@ -272,9 +333,20 @@ def render_login_gate():
         if _try_restore_from_cookie():
             st.rerun()
     if is_logged_in():
-        _sync_cookie()
-        return True
+        try:
+            _get_client()
+        except Exception:
+            pass                                   # network trouble is handled when loading data
+        if not st.session_state.get("_auth_lost"):
+            _sync_cookie()
+            return True
+        # The login really ended (expired or signed out elsewhere). Leave the cookie:
+        # another tab may have stored a newer one, which a page refresh will use.
+        _reset_user_state(keep_client=False)
+        st.session_state._restore_tried = True
+        notify("Your session has ended. Refresh the page or log in again.")
 
+    render_flash()
     if st.session_state.pop("_eq_clear_cookie", False):
         _write_cookies({_COOKIE_RT: "", _COOKIE_PN: ""}, clear=True)
         st.session_state.pop("_cookie_rt", None)
@@ -304,9 +376,11 @@ def render_login_gate():
             with st.form("login_form", clear_on_submit=False):
                 name = st.text_input("Profile Name", key="login_name")
                 pw = st.text_input("Password", type="password", key="login_pw")
+                keep = st.checkbox("Keep me signed in on this device", value=True, key="login_keep",
+                                   help="Turn this off on a shared computer.")
                 submitted = st.form_submit_button("Login", type="primary", width='stretch')
             if submitted:
-                ok, msg = sign_in(name, pw)
+                ok, msg = sign_in(name, pw, keep)
                 if ok:
                     st.rerun()
                 else:
@@ -317,12 +391,14 @@ def render_login_gate():
                 name2 = st.text_input("Choose a Profile Name", key="signup_name")
                 pw2 = st.text_input(f"Choose a Password (min {_MIN_PASSWORD_LEN} characters)",
                                     type="password", key="signup_pw")
+                keep2 = st.checkbox("Keep me signed in on this device", value=True, key="signup_keep",
+                                    help="Turn this off on a shared computer.")
                 submitted2 = st.form_submit_button("Create Profile", type="primary", width='stretch')
             st.markdown('<div class="eq-login-note">⚠️ There is <b>no password recovery</b> because no email is stored. '
                         'Keep your password safe and download a backup from the Dashboard now and then.</div>',
                         unsafe_allow_html=True)
             if submitted2:
-                ok, msg = sign_up(name2, pw2)
+                ok, msg = sign_up(name2, pw2, keep2)
                 if ok:
                     st.rerun()
                 else:
@@ -335,47 +411,125 @@ def render_login_gate():
 # STORAGE — each function only ever touches the logged-in user's own
 # row, enforced both here (via user_id) and at the database level
 # (Row Level Security policies in supabase_setup.sql).
+#
+# Each row is read once per session and remembered together with its version
+# (updated_at). A save only succeeds if the stored version is still the one we
+# read, so another tab or device can never be silently overwritten.
 # ═══════════════════════════════════════════════════════════════════
+def _row_key(table):
+    return f"_row_{table}"
+
+
+def _missing_version_column(e):
+    return "updated_at" in str(e)
+
+
+def _fetch_row(table, uid):
+    q = _get_client().table(table)
+    if not st.session_state.get("_no_version_column"):
+        try:
+            resp = q.select("data,updated_at").eq("user_id", uid).limit(1).execute()
+            r = resp.data[0] if resp.data else None
+            return {"exists": bool(r), "raw": r["data"] if r else None, "ver": r["updated_at"] if r else None}
+        except Exception as e:
+            if not _missing_version_column(e):
+                raise
+            _log.warning("Table %s has no updated_at column — run supabase_setup.sql", table)
+            st.session_state._no_version_column = True
+    resp = _get_client().table(table).select("data").eq("user_id", uid).limit(1).execute()
+    r = resp.data[0] if resp.data else None
+    return {"exists": bool(r), "raw": r["data"] if r else None, "ver": None}
+
+
 def _table_get(table, default):
     uid = st.session_state.get("_sb_user_id")
     if not uid:
         return default
     try:
-        client = _get_client()
-        resp = client.table(table).select("data").eq("user_id", uid).limit(1).execute()
-        st.session_state[f"_load_failed_{table}"] = False
-        if resp.data:
-            return json.loads(resp.data[0]["data"])
-        return default
+        row = st.session_state.get(_row_key(table))
+        if row is None:
+            row = _fetch_row(table, uid)
+            if row["exists"]:
+                json.loads(row["raw"])            # unreadable data counts as a failed load
+            st.session_state[_row_key(table)] = row
+        return json.loads(row["raw"]) if row["exists"] else default
     except Exception:
-        # Remember the failure: _table_save will REFUSE to write to this table
-        # until a load succeeds, so a flaky network can never turn into
-        # "empty default overwrites the real data".
-        st.session_state[f"_load_failed_{table}"] = True
         _log.error("Load failed for table %s", table, exc_info=True)
-        st.warning("Could not load your saved data right now. Saving is paused to protect it — please refresh in a moment.")
         return default
 
 
 def load_failed(table):
-    return bool(st.session_state.get(f"_load_failed_{table}"))
+    """True until this table has been read successfully in this session."""
+    return _row_key(table) not in st.session_state
+
+
+def ensure_loaded():
+    """Read all of this person's data. False if any of it could not be read — the
+    app must then stop, so nothing can be edited on top of missing data."""
+    for t in _TABLES:
+        _table_get(t, None)
+    return not any(load_failed(t) for t in _TABLES)
+
+
+def request_reload():
+    """Forget everything loaded in this session; the next run reads it afresh."""
+    st.session_state._eq_reload = True
+
+
+def begin_run():
+    if st.session_state.pop("_eq_reload", False):
+        for k in list(st.session_state.keys()):
+            if k not in _KEEP_ON_RELOAD and not k.startswith("_sb_"):
+                st.session_state.pop(k, None)
+
+
+class _Conflict(Exception):
+    pass
 
 
 def _table_save(table, value):
+    """True only if the value is now stored."""
     uid = st.session_state.get("_sb_user_id")
     if not uid:
         return False
     if load_failed(table):
-        st.warning("Your saved data could not be loaded, so this change was NOT saved (to avoid overwriting it). Refresh and try again.")
+        notify("Your saved data could not be loaded, so this change was NOT saved (to avoid overwriting it).")
         return False
-    try:
-        client = _get_client()
-        payload = {"user_id": uid, "data": json.dumps(value, default=str)}
-        client.table(table).upsert(payload, on_conflict="user_id").execute()
+    row = st.session_state[_row_key(table)]
+    raw = json.dumps(value, default=str)
+    if row["exists"] and raw == row["raw"]:
         return True
+    try:
+        tbl = lambda: _get_client().table(table)
+        payload = {"data": raw}
+        if not st.session_state.get("_no_version_column"):
+            payload["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if not row["exists"]:
+            try:
+                resp = tbl().insert({"user_id": uid, **payload}).execute()
+            except Exception as e:
+                if "23505" in str(e) or "duplicate key" in str(e):
+                    raise _Conflict
+                raise
+        elif row["ver"]:
+            resp = tbl().update(payload).eq("user_id", uid).eq("updated_at", row["ver"]).execute()
+        else:                                      # no version column: compare the content instead
+            if _fetch_row(table, uid)["raw"] != row["raw"]:
+                raise _Conflict
+            resp = tbl().update(payload).eq("user_id", uid).execute()
+        if not resp.data:
+            raise _Conflict
+        st.session_state[_row_key(table)] = {"exists": True, "raw": raw, "ver": resp.data[0].get("updated_at")}
+        return True
+    except _Conflict:
+        _log.warning("Save conflict on table %s", table)
+        notify("This data was changed in another tab or device, so your last change was not saved. "
+               "The latest version has been loaded — please make the change again.")
+        request_reload()
+        return False
     except Exception:
         _log.error("Save failed for table %s", table, exc_info=True)
-        st.warning("Could not save — please use Download Backup as a safeguard.")
+        notify("Could not save your last change. Please check your connection and try again.")
         return False
 
 
@@ -401,20 +555,18 @@ def save_mf_store(store):
 
 
 def delete_all_data():
-    """Wipe this account's data (all 3 tables) — the account itself
-    still exists, only the saved data is cleared."""
+    """Wipe this account's data (all 3 tables) — the account itself still exists.
+    Returns the list of tables that could NOT be deleted."""
     uid = st.session_state.get("_sb_user_id")
-    if not uid:
-        return
-    client = _get_client()
+    failed = []
     for table in _TABLES:
         try:
-            client.table(table).delete().eq("user_id", uid).execute()
+            _get_client().table(table).delete().eq("user_id", uid).execute()
         except Exception:
             _log.error("Delete failed for table %s", table, exc_info=True)
-        st.session_state.pop(f"_load_failed_{table}", None)
-    for k in ("portfolios", "fa_profile", "fa_loaded", "fa_hydrated", "mf_store"):
-        st.session_state.pop(k, None)
+            failed.append(table)
+    request_reload()
+    return failed
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -422,6 +574,10 @@ def delete_all_data():
 # from it.
 # ═══════════════════════════════════════════════════════════════════
 def export_full_backup():
+    """The backup as JSON text, or None if any part could not be read (never an
+    empty file that merely looks like a backup)."""
+    if not ensure_loaded():
+        return None
     payload = {
         "_equitex_backup_version": _BACKUP_VERSION,
         "portfolios": get_portfolios(),
@@ -431,29 +587,38 @@ def export_full_backup():
     return json.dumps(payload, indent=2, default=str)
 
 
-def restore_full_backup(json_text):
+def check_backup(json_text):
+    """(payload, message). payload is None when the file must not be restored."""
+    if len(json_text) > 5_000_000:
+        return None, "Backup file is too large."
     try:
         payload = json.loads(json_text)
-    except Exception as e:
-        return False, f"That doesn't look like a valid backup file: {e}"
-
+    except ValueError:
+        return None, "That doesn't look like a valid backup file."
     if not isinstance(payload, dict) or "_equitex_backup_version" not in payload:
-        return False, "This file doesn't look like an EQUITEX PRO backup."
-    if len(json_text) > 5_000_000:
-        return False, "Backup file is too large."
-    if not isinstance(payload.get("portfolios", []), list) \
-            or not isinstance(payload.get("profile", {}), dict) \
-            or not isinstance(payload.get("mf_store", {}), dict):
-        return False, "Backup file has an unexpected structure."
+        return None, "This file doesn't look like an EQUITEX PRO backup."
+    clean, problems = {}, []
+    for key, fn in (("portfolios", clean_portfolios), ("profile", clean_profile), ("mf_store", clean_mf_store)):
+        if key in payload:
+            clean[key], bad = fn(payload[key])
+            problems += bad
+    if problems:
+        return None, "This backup is damaged and was not restored: " + "; ".join(problems[:3]) + "."
+    if not clean:
+        return None, "Backup file was valid but contained no recognizable data."
+    funds = sum(len(a["funds"]) for a in clean.get("mf_store", {}).get("accounts", {}).values()) \
+        + len(clean.get("mf_store", {}).get("funds", []))
+    return clean, (f"{len(clean.get('portfolios', []))} portfolio(s), {funds} mutual fund(s), "
+                   f"profile: {clean.get('profile', {}).get('self_name') or 'no name set'}")
 
-    restored = []
-    if "portfolios" in payload and save_portfolios(payload["portfolios"]):
-        restored.append("portfolios")
-    if "profile" in payload and save_finance_profile(payload["profile"]):
-        restored.append("wealth/budget profile")
-    if "mf_store" in payload and save_mf_store(payload["mf_store"]):
-        restored.append("mutual funds")
 
-    if not restored:
-        return False, "Backup file was valid but contained no recognizable data."
-    return True, f"Restored: {', '.join(restored)}."
+def restore_full_backup(json_text):
+    payload, msg = check_backup(json_text)
+    if payload is None:
+        return False, msg
+    savers = {"portfolios": save_portfolios, "profile": save_finance_profile, "mf_store": save_mf_store}
+    failed = [k for k in payload if not savers[k](payload[k])]
+    request_reload()                               # drop the old copy held in this session
+    if failed:
+        return False, "Only part of the backup was restored. Not restored: " + ", ".join(failed) + ". Please try again."
+    return True, "Backup restored."

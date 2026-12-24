@@ -1,6 +1,5 @@
 """
 EQUITEX PRO — Mutual Fund & CAS Portfolio Module
-_VERSION = "v6-clean-errors"  # update check: if this prints, correct file is loaded
 ==================================================
 • Multi-account: import CAS statements for self + spouse + family
 • casparser library for CDSL / NSDL / CAMS / KFintech PDF parsing
@@ -13,10 +12,13 @@ _VERSION = "v6-clean-errors"  # update check: if this prints, correct file is lo
 """
 
 import streamlit as st
-import json, os, re, io, datetime, tempfile
+import os, re, io, datetime, tempfile, time
 import requests
 import html as _html
 import logging
+
+from equitex_core import (clean_mf_store, fund_value, fund_words, fund_xirr,
+                          month_year_to_iso, num, plan_of, to_date)
 
 _log = logging.getLogger("equitex.mf")
 
@@ -26,8 +28,8 @@ def esc(v):
     return _html.escape("" if v is None else str(v), quote=True)
 
 # ── Constants ─────────────────────────────────────────────────
-MFAPI_SEARCH = "https://api.mfapi.in/mf/search?q={}"
 MFAPI_LATEST = "https://api.mfapi.in/mf/{}/latest"
+AMFI_NAVALL  = "https://portal.amfiindia.com/spages/NAVAll.txt"   # official list: ISIN → scheme code, NAV
 MFAPI_HIST   = "https://api.mfapi.in/mf/{}"
 CACHE_TTL    = 3600
 
@@ -42,14 +44,16 @@ ACCOUNT_RELATIONS = ["Self","Spouse","Father","Mother","Son","Daughter","Other"]
 # ── Disk persistence ──────────────────────────────────────────
 def get_store() -> dict:
     from equitex_store import get_mf_store
-    store = get_mf_store()
+    store, problems = clean_mf_store(get_mf_store())
+    if problems:
+        _log.warning("Stored mutual funds needed repair: %s", problems)
     st.session_state.mf_store = store
     return store
 
 def save_store(store: dict):
     st.session_state.mf_store = store
     from equitex_store import save_mf_store
-    save_mf_store(store)
+    return save_mf_store(store)
 
 # ── Account helpers ───────────────────────────────────────────
 def get_accounts(store: dict) -> dict:
@@ -58,71 +62,150 @@ def get_accounts(store: dict) -> dict:
 def all_funds(store: dict) -> list:
     out = []
     for acc_id, acc in store.get("accounts", {}).items():
-        for f in acc.get("funds", []):
-            out.append({**f, "_account_id": acc_id,
+        for i, f in enumerate(acc.get("funds", [])):
+            out.append({**f, "_account_id": acc_id, "_idx": i,
                         "_account_name": acc.get("name", acc_id),
                         "_relation": acc.get("relation", "")})
-    for f in store.get("funds", []):
-        out.append({**f, "_account_id": "manual",
+    for i, f in enumerate(store.get("funds", [])):
+        out.append({**f, "_account_id": "manual", "_idx": i,
                     "_account_name": "Manual", "_relation": "Self"})
     return out
 
-# ── mfapi.in helpers ──────────────────────────────────────────
+def fund_list(store: dict, acc_id: str) -> list:
+    """The stored (editable) list a fund from all_funds() belongs to."""
+    if acc_id == "manual":
+        return store.setdefault("funds", [])
+    return store["accounts"][acc_id].setdefault("funds", [])
+
+# ── NAV sources ───────────────────────────────────────────────
+# The cached functions raise on failure: Streamlit caches only successful results,
+# so a network blip is retried on the next attempt instead of being remembered.
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _search_funds(q):
+    r = requests.get("https://api.mfapi.in/mf/search", params={"q": q}, timeout=8)
+    r.raise_for_status()
+    return r.json()[:50]
+
 def search_funds(q: str) -> list:
     if len(q) < 3: return []
     try:
-        r = requests.get(MFAPI_SEARCH.format(requests.utils.quote(q)), timeout=8)
-        return r.json()[:20] if r.status_code == 200 else []
+        return _search_funds(q)
     except Exception:
+        _log.warning("Fund search failed", exc_info=True)
         return []
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _latest_nav(code):
+    r = requests.get(MFAPI_LATEST.format(code), timeout=8)
+    r.raise_for_status()
+    d = r.json()["data"][0]
+    return {"nav": float(d["nav"]), "date": d["date"]}
+
 def fetch_latest_nav(code) -> dict:
+    hit = amfi_index()["by_code"].get(str(code))
+    if hit:
+        return {"nav": hit["nav"], "date": hit["date"]}
     try:
-        r = requests.get(MFAPI_LATEST.format(code), timeout=8)
-        if r.status_code == 200:
-            d = r.json().get("data", [])
-            if d:
-                return {"nav": float(d[0]["nav"]), "date": d[0]["date"]}
+        return _latest_nav(code)
     except Exception:
-        pass
-    return {}
+        _log.warning("NAV lookup failed for %s", code, exc_info=True)
+        return {}
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def fetch_nav_history(code, days=365) -> list:
+def _nav_history(code):
+    r = requests.get(MFAPI_HIST.format(code), timeout=12)
+    r.raise_for_status()
+    return r.json()["data"]
+
+def fetch_nav_history(code, days=400) -> list:
+    """Newest first, covering the last N calendar days."""
     try:
-        r = requests.get(MFAPI_HIST.format(code), timeout=12)
-        return r.json().get("data", [])[:days] if r.status_code == 200 else []
+        cutoff = datetime.date.today() - datetime.timedelta(days=days)
+        return [h for h in _nav_history(code) if (to_date(h["date"]) or datetime.date.min) >= cutoff]
     except Exception:
+        _log.warning("NAV history failed for %s", code, exc_info=True)
         return []
+
+def parse_amfi(text: str) -> dict:
+    """AMFI NAVAll.txt → {"by_isin": {...}, "by_code": {...}}"""
+    by_isin, by_code = {}, {}
+    for line in text.splitlines():
+        c = [x.strip() for x in line.split(";")]
+        if len(c) < 6 or not c[0].isdigit() or num(c[-2]) <= 0:
+            continue
+        rec = {"code": int(c[0]), "name": c[3], "nav": num(c[-2]), "date": c[-1]}
+        by_code[c[0]] = rec
+        for isin in c[1:3]:
+            if re.fullmatch(r"IN[A-Z0-9]{10}", isin):
+                by_isin[isin] = rec
+    return {"by_isin": by_isin, "by_code": by_code}
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _amfi_download():
+    r = requests.get(AMFI_NAVALL, timeout=20)
+    r.raise_for_status()
+    idx = parse_amfi(r.text)
+    if len(idx["by_code"]) < 100:
+        raise ValueError("AMFI list looks incomplete")
+    return idx
+
+_amfi_retry_at = 0.0
+
+def amfi_index() -> dict:
+    global _amfi_retry_at
+    if time.time() < _amfi_retry_at:               # one slow failure must not repeat per fund
+        return {"by_isin": {}, "by_code": {}}
+    try:
+        return _amfi_download()
+    except Exception:
+        _amfi_retry_at = time.time() + 60
+        _log.warning("AMFI NAV list unavailable", exc_info=True)
+        return {"by_isin": {}, "by_code": {}}
+
+def resolve_scheme(name, isin="", amfi="", known_nav=0.0):
+    """AMFI scheme code for exactly this fund and plan, or None.
+
+    ISIN is definitive. A name match is used only if the Direct/Regular and
+    Growth/IDCW variants agree and the NAV is near the statement's — a wrong plan
+    would silently misprice the holding."""
+    idx = amfi_index()
+    if isin and isin in idx["by_isin"]:
+        return idx["by_isin"][isin]["code"]
+    if str(amfi or "").isdigit():
+        return int(amfi)
+    want, plan = fund_words(name), plan_of(name)
+    if not want:
+        return None
+    best = None
+    for r in search_funds(" ".join(str(name).split()[:4])):
+        cand = r.get("schemeName", "")
+        got = fund_words(cand)
+        score = len(want & got) / len(want | got) if got else 0
+        if plan_of(cand) == plan and score >= 0.75 and (best is None or score > best[0]):
+            best = (score, r["schemeCode"])
+    if not best:
+        return None
+    if known_nav > 0:
+        nav = fetch_latest_nav(best[1]).get("nav", 0)
+        if not nav or not 0.7 <= nav / known_nav <= 1.4:
+            return None
+    return best[1]
 
 # ── Financial calcs ───────────────────────────────────────────
 def abs_ret(inv, cur):
     return (cur - inv) / inv * 100 if inv > 0 else 0.0
 
-def cagr(inv, cur, years):
-    if inv <= 0 or cur <= 0 or years <= 0: return 0.0
-    return ((cur / inv) ** (1.0 / years) - 1) * 100
-
-def xirr_est(inv, cur, sip, since_iso):
-    try:
-        since = datetime.date.fromisoformat(since_iso)
-        years = max(0.08, (datetime.date.today() - since).days / 365.25)
-    except Exception:
-        years = 1.0
-    if sip > 0:
-        return cagr(inv + sip * years * 12, cur, years / 2)
-    return cagr(inv, cur, years)
-
 def nav_period_ret(history, days):
-    if len(history) < days: return None
-    try:
-        latest = float(history[0]["nav"])
-        past   = float(history[days - 1]["nav"])
-        return (latest - past) / past * 100
-    except Exception:
-        return None
+    """Return over the last N calendar days, or None if history is too short."""
+    pts = [(to_date(h.get("date")), num(h.get("nav"))) for h in history]
+    pts = [(d, n) for d, n in pts if d and n > 0]
+    if not pts: return None
+    latest_d, latest = max(pts)
+    target = latest_d - datetime.timedelta(days=days)
+    older = [x for x in pts if x[0] <= target]
+    if not older: return None
+    past = max(older)[1]
+    return (latest - past) / past * 100
 
 def _values_hidden():
     return st.session_state.get("values_hidden", True)
@@ -131,10 +214,11 @@ def fmt(n):
     if n is None: return "—"
     if _values_hidden(): return "••••••"
     n = float(n)
-    if n >= 1e7:  return f"Rs {n/1e7:.2f} Cr"
-    if n >= 1e5:  return f"Rs {n/1e5:.2f} L"
-    if n >= 1e3:  return f"Rs {n/1e3:.1f}K"
-    return f"Rs {n:,.0f}"
+    sign, n = ("−" if n < 0 else ""), abs(n)
+    if n >= 1e7:  return f"{sign}Rs {n/1e7:.2f} Cr"
+    if n >= 1e5:  return f"{sign}Rs {n/1e5:.2f} L"
+    if n >= 1e3:  return f"{sign}Rs {n/1e3:.1f}K"
+    return f"{sign}Rs {n:,.0f}"
 
 def fmt_inr(n): return fmt(n)
 
@@ -222,8 +306,9 @@ def parse_generic_mf_holdings(file_bytes: bytes) -> dict:
                 "schemes": schemes,
             }],
         }
-    except Exception as e:
-        return {"ok": False, "errors": [f"Could not parse Excel: {str(e)[:200]}"]}
+    except Exception:
+        _log.error("Holdings Excel parse failed", exc_info=True)
+        return {"ok": False, "errors": ["Couldn't read that Excel file. Please check it is an unmodified export."]}
 
 
 def parse_mf_excel_router(file_bytes: bytes) -> dict:
@@ -394,16 +479,14 @@ def parse_mf_excel(file_bytes: bytes) -> dict:
             "statement_period":{"from":"","to":""},"folios":folios,
             "errors":[f"ℹ️ {len(folios)} account(s), {tf} fund(s) parsed from Excel"]}
 
-    except ImportError:
-        return {"ok":False,"errors":["openpyxl not installed: pip install openpyxl"]}
-    except Exception as e:
+    except Exception:
         _log.error("Excel parse failed", exc_info=True)
         return {"ok":False,"errors":["Couldn't read that Excel file. Check it matches the template and try again."]}
 
 def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
     """
     Parse CDSL/NSDL CAS PDF.
-    Tries 5 extraction methods in order — one will always work.
+    Tries several text extractors with our own CDSL parser, then casparser.
     """
     errors  = []
     raw_text = None
@@ -455,7 +538,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
                 tmp.write(file_bytes)
                 tmp_path = tmp.name
-            raw_text = _pdfminer_extract(tmp_path, laparams=LAParams())
+            raw_text = _pdfminer_extract(tmp_path, password=password or "", laparams=LAParams())
         finally:
             if tmp_path:
                 try: os.unlink(tmp_path)
@@ -465,7 +548,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
     except ImportError:
         pass
     except Exception as e:
-        errors.append(f"pdfminer error: {e}")
+        errors.append(f"pdfminer: {type(e).__name__} {e}"); _log.warning("pdfminer failed", exc_info=True)
 
     # ── 2. pypdf ──────────────────────────────────────────────────────────
     if not (raw_text and raw_text.strip()):
@@ -484,7 +567,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
         except ImportError:
             pass
         except Exception as e:
-            errors.append(f"pypdf error: {e}")
+            errors.append(f"pypdf: {type(e).__name__} {e}"); _log.warning("pypdf failed", exc_info=True)
 
     # ── 3. pdfplumber (temp file) ─────────────────────────────────────────
     if not (raw_text and raw_text.strip()):
@@ -505,7 +588,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
         except ImportError:
             errors.append("pdfplumber not installed — run: pip install pdfplumber")
         except Exception as e:
-            errors.append(f"pdfplumber error: {e}")
+            errors.append(f"pdfplumber: {type(e).__name__} {e}"); _log.warning("pdfplumber failed", exc_info=True)
 
     # ── 4. pymupdf (fitz) ─────────────────────────────────────────────────
     if not (raw_text and raw_text.strip()):
@@ -522,80 +605,99 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
         except ImportError:
             pass
         except Exception as e:
-            errors.append(f"pymupdf error: {e}")
-
-    # ── 5. casparser (last — known to fail on this CDSL format) ──────────
-    if not (raw_text and raw_text.strip()):
-        try:
-            import casparser as _cas
-            tmp_path = None
-            try:
-                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-                    tmp.write(file_bytes)
-                    tmp_path = tmp.name
-                raw = _cas.read_cas_pdf(tmp_path, password)
-            finally:
-                if tmp_path:
-                    try: os.unlink(tmp_path)
-                    except Exception: pass
-
-            investor = {
-                "name":   str(getattr(raw.investor_info, "name",   "") or ""),
-                "email":  str(getattr(raw.investor_info, "email",  "") or ""),
-                "pan":    "",
-                "mobile": str(getattr(raw.investor_info, "mobile", "") or ""),
-            }
-            folios = []
-            for folio in (raw.folios or []):
-                schemes = []
-                for s in (folio.schemes or []):
-                    val = s.valuation or {}
-                    schemes.append({
-                        "scheme":         str(s.scheme or ""),
-                        "isin":           str(getattr(s, "isin",  "") or ""),
-                        "amfi":           str(getattr(s, "amfi",  "") or ""),
-                        "units":          float(getattr(s, "close", 0) or 0),
-                        "nav":            float(getattr(val, "nav",   0) or 0),
-                        "value":          float(getattr(val, "value", 0) or 0),
-                        "cost":           float(getattr(val, "cost",  0) or 0),
-                        "valuation_date": str(getattr(val, "date",  "") or ""),
-                    })
-                folios.append({
-                    "folio":   str(getattr(folio, "folio", "") or ""),
-                    "amc":     str(getattr(folio, "amc",   "") or ""),
-                    "pan":     str(getattr(folio, "PAN",   "") or ""),
-                    "schemes": schemes,
-                })
-            return {
-                "ok": True, "source": "casparser",
-                "investor": investor,
-                "statement_period": {
-                    "from": str(getattr(raw.statement_period, "from", "") or ""),
-                    "to":   str(getattr(raw.statement_period, "to",   "") or ""),
-                },
-                "file_type": str(getattr(raw, "file_type", "CAS") or "CAS"),
-                "folios": folios, "errors": [],
-            }
-        except ImportError:
-            pass
-        except Exception as e:
-            errors.append(f"casparser error: {e}")
+            errors.append(f"pymupdf: {type(e).__name__} {e}"); _log.warning("pymupdf failed", exc_info=True)
 
     # ── Parse whatever text we got ────────────────────────────────────────
     if raw_text and raw_text.strip():
         result = _parse_cdsl_text(raw_text)
-        # Remove info-only messages from errors shown to user
-        user_errors = [e for e in errors if not e.startswith("ℹ️")]
-        result["errors"] = user_errors + result.get("errors", [])
+        if result.get("ok"):
+            result["errors"] = []
+            return result
+
+    # CAMS / KFintech statements (and CDSL/NSDL layouts the parser above doesn't know)
+    result, reason = _parse_with_casparser(file_bytes, password)
+    if result:
         return result
+    if raw_text and raw_text.strip():
+        errors = ["No mutual fund rows were recognised in this statement."]
+    elif reason == "password" or any("password" in e.lower() or "decrypt" in e.lower() for e in errors):
+        errors = ["The PDF is password-protected and that password didn't work."]
+    else:
+        errors = ["No text could be read from this PDF. It may be a scan."]
 
     return {
         "ok": False, "source": "error",
         "investor": {}, "folios": [],
         "statement_period": {}, "file_type": "",
-        "errors": [e for e in errors if not e.startswith("ℹ️")]
-                  or ["Could not extract text from PDF. Install pypdf: pip install pypdf"],
+        "errors": errors,
     }
+
+
+def casdata_to_parsed(raw) -> dict:
+    """casparser result (CAMS/KFintech or NSDL/CDSL) → our common structure."""
+    g = lambda o, k, d="": getattr(o, k, None) or d
+    folios = []
+    for folio in g(raw, "folios", []):
+        schemes = []
+        for s in g(folio, "schemes", []):
+            val, units = g(s, "valuation", None), num(g(s, "close", 0))
+            if units <= 0:
+                continue
+            flows, tx = [], g(s, "transactions", [])
+            for t in tx:
+                kind, amt = str(getattr(t.type, "value", t.type)).upper(), num(t.amount)
+                if amt and not any(k in kind for k in ("REINVEST", "TAX", "SEGREGATION", "MISC", "UNKNOWN", "REVERSAL")):
+                    # purchases are positive in the statement; a payout is money received
+                    flows.append([str(t.date), abs(amt) if "PAYOUT" in kind else -amt])
+            # Cash flows give an exact XIRR only if they start from zero units.
+            complete = bool(flows) and num(g(s, "open", 0)) == 0 and not any(
+                k in str(getattr(t.type, "value", t.type)).upper() for t in tx
+                for k in ("REVERSAL", "GIFT", "TRANSMISSION", "MERGER", "UNKNOWN"))
+            nav, value = num(g(val, "nav", 0)), num(g(val, "value", 0))
+            schemes.append({
+                "scheme": str(g(s, "scheme")), "isin": str(g(s, "isin")), "amfi": str(g(s, "amfi")),
+                "units": units, "nav": nav, "value": value or units * nav, "cost": num(g(val, "cost", 0)),
+                "valuation_date": str(g(val, "date")), "flows": flows if complete else [],
+            })
+        if schemes:
+            folios.append({"folio": str(g(folio, "folio")), "amc": str(g(folio, "amc")),
+                           "pan": str(g(folio, "PAN")), "schemes": schemes})
+    for acc in g(raw, "accounts", []):                       # demat statements
+        rows = [{"scheme": str(g(m, "name") or g(m, "isin")), "isin": str(g(m, "isin")), "amfi": str(g(m, "amfi")),
+                 "units": num(g(m, "balance", 0)), "nav": num(g(m, "nav", 0)), "value": num(g(m, "value", 0)),
+                 "cost": num(g(m, "total_cost", 0)), "folio": str(g(m, "folio")), "valuation_date": ""}
+                for m in g(acc, "mutual_funds", [])]
+        rows = [r for r in rows if r["units"] > 0]
+        if rows:
+            owner = (g(acc, "owners", []) or [None])[0]
+            folios.append({"folio": "", "amc": "", "pan": str(g(owner, "PAN")), "schemes": rows})
+    info, per = g(raw, "investor_info", None), g(raw, "statement_period", None)
+    pans = {f["pan"] for f in folios if f["pan"]}
+    return {
+        "ok": bool(folios), "source": "casparser", "folios": folios, "errors": [],
+        "investor": {"name": str(g(info, "name")), "email": "", "mobile": "",
+                     "pan": pans.pop() if len(pans) == 1 else ""},
+        "statement_period": {"from": str(g(per, "from_")), "to": str(g(per, "to"))},
+        "file_type": str(getattr(getattr(raw, "file_type", "CAS"), "value", getattr(raw, "file_type", "CAS"))),
+    }
+
+
+def _parse_with_casparser(file_bytes, password):
+    """(parsed or None, reason)"""
+    try:
+        import casparser
+        from casparser.exceptions import IncorrectPasswordError
+    except ImportError:
+        _log.warning("casparser is not installed; CAMS/KFintech statements can't be read")
+        return None, "missing"
+    try:
+        parsed = casdata_to_parsed(casparser.read_cas_pdf(io.BytesIO(file_bytes), password or ""))
+        return (parsed, "") if parsed["ok"] else (None, "empty")
+    except IncorrectPasswordError:
+        return None, "password"
+    except Exception:
+        _log.warning("casparser could not read the statement", exc_info=True)
+        return None, "unreadable"
 
 
 def _parse_cdsl_text(text: str) -> dict:
@@ -751,49 +853,10 @@ def _parse_cdsl_text(text: str) -> dict:
     }
 
 
-def _regex_parse_cas(text: str) -> dict:
-    """Generic fallback for non-CDSL formats."""
-    clean = re.sub(r'[^\x00-\x7F]+', ' ', text)
-    investor = {"name": "", "email": "", "pan": "", "mobile": ""}
-    m = re.search(r'([A-Z][A-Z ]{3,40})\s*\(\s*PAN\s*[:\s]+([A-Z]{5}\d{4}[A-Z])\s*\)', clean)
-    if m:
-        investor["name"] = m.group(1).strip()
-        investor["pan"]  = m.group(2).strip()
-    period = {"from": "", "to": ""}
-    file_type = "CDSL" if "CDSL" in clean else ("NSDL" if "NSDL" in clean else "CAS")
-    ISIN_ROW = re.compile(
-        r'\b(IN[FE][A-Z0-9]{9})\b\s+([\d]+(?:/[\d]+)?)\s+([\d,]+\.\d+)\s+'
-        r'([\d,]+\.?\d*)\s+([\d,]+\.?\d*)\s+([\d,]+\.?\d*)\s+(-?[\d,]+\.?\d*)\s+(-?[\d,]+\.?\d*)'
-    )
-    schemes, seen = [], set()
-    for m in ISIN_ROW.finditer(clean):
-        key = (m.group(1), m.group(2))
-        if key in seen: continue
-        seen.add(key)
-        try:
-            schemes.append({
-                "scheme": m.group(1), "isin": m.group(1), "amfi": "",
-                "units": float(m.group(3).replace(',','')),
-                "nav":   float(m.group(4).replace(',','')),
-                "value": float(m.group(6).replace(',','')),
-                "cost":  float(m.group(5).replace(',','')),
-                "valuation_date": "",
-            })
-        except Exception: pass
-    folios = [{"folio":"","amc":"","pan":"","schemes":schemes}] if schemes else []
-    return {"ok": bool(schemes), "investor": investor, "statement_period": period,
-            "file_type": file_type, "folios": folios, "errors": []}
-
-
-
-
 # ── Convert parsed CAS → fund dicts ──────────────────────────
 def cas_to_funds(parsed: dict) -> list:
-    """Convert parsed data to fund objects — and immediately look up each
-    fund's LIVE NAV by ISIN/name (via mfapi.in/AMFI), since the NAV in the
-    imported Excel/PDF is only as fresh as the statement date. This
-    replaces the old behavior of deferring NAV refresh to a manual button
-    click after import."""
+    """Convert parsed data to fund objects, priced at today's NAV when the exact
+    scheme can be identified and at the statement's NAV otherwise."""
     funds=[]; source=parsed.get("source","CAS")
     for folio in parsed.get("folios",[]):
         amc=folio.get("amc","")
@@ -804,31 +867,12 @@ def cas_to_funds(parsed: dict) -> list:
             value=float(s.get("value",0) or 0); cost=float(s.get("cost",0) or 0)
             if not nm or (units==0 and value==0 and cost==0): continue
 
-            # ── Resolve AMFI scheme code: direct code → ISIN search → name search ──
-            sc=None
-            if amfi and str(amfi).isdigit(): sc=int(amfi)
-            if not sc and isin:
-                try:
-                    res = search_funds(isin)
-                    if res: sc = res[0]["schemeCode"]
-                except Exception:
-                    pass
-            if not sc and nm:
-                try:
-                    res = search_funds(nm[:30])
-                    if res: sc = res[0]["schemeCode"]
-                except Exception:
-                    pass
-
-            # ── Fetch live NAV now (falls back to the CAS/Excel NAV if the lookup fails) ──
+            sc = resolve_scheme(nm, isin, amfi, nav)
             lnav, ldate = nav, s.get("valuation_date","")
             if sc:
-                try:
-                    nd = fetch_latest_nav(sc)
-                    if nd:
-                        lnav, ldate = nd["nav"], nd["date"]
-                except Exception:
-                    pass
+                nd = fetch_latest_nav(sc)
+                if nd:
+                    lnav, ldate = nd["nav"], nd["date"]
 
             lval = units*lnav if units>0 and lnav>0 else (value if value>0 else 0.0)
             inv  = cost if cost>0 else (value if value>0 else round(units*nav,2))
@@ -841,6 +885,7 @@ def cas_to_funds(parsed: dict) -> list:
                 "invested":inv,"current_value":lval,"latest_nav":lnav,"nav_date":ldate,
                 "pnl":pnl,"cas_nav":nav,"cas_value":value,"sip":0,"since":"","since_date":"","source":source,
             }
+            obj["flows"] = s.get("flows") or []     # always set: old cash flows never outlive new units
             if aid:
                 obj["_import_account_id"]   = aid
                 obj["_import_account_name"] = s.get("_account_name",fanm)
@@ -848,17 +893,49 @@ def cas_to_funds(parsed: dict) -> list:
             funds.append(obj)
     return funds
 
-def refresh_navs(funds: list) -> list:
+_KEEP_ON_IMPORT = ("sip", "since", "since_date", "category")
+
+def merge_funds(existing: list, new: list):
+    """Apply a newer statement to an account. Same fund + same folio → update units,
+    cost and value but keep what the user entered. Returns (added, updated)."""
+    def same(a, b):
+        fa, fb = str(a.get("folio") or "").replace(" ", ""), str(b.get("folio") or "").replace(" ", "")
+        if fa and fb and fa != fb:
+            return False
+        if a.get("isin") and b.get("isin"):
+            return a["isin"] == b["isin"]
+        return a.get("name", "").lower() == b.get("name", "").lower()
+    added = updated = 0
+    taken = set()
+    for f in new:
+        i = next((i for i, x in enumerate(existing) if i not in taken and same(x, f)), None)
+        if i is None:
+            existing.append(f); taken.add(len(existing) - 1); added += 1
+        else:
+            old = existing[i]
+            existing[i] = {**old, **f, **{k: old[k] for k in _KEEP_ON_IMPORT if old.get(k)}}
+            taken.add(i); updated += 1
+    return added, updated
+
+def refresh_navs(funds: list) -> int:
+    """Update NAVs in place; returns how many were updated. The scheme is re-checked
+    by ISIN, which also repairs funds linked to the wrong plan by older versions."""
+    n = 0
     for f in funds:
-        if f.get("scheme_code"):
-            nd = fetch_latest_nav(f["scheme_code"])
-            if nd:
-                f["latest_nav"] = nd["nav"]
-                f["nav_date"]   = nd["date"]
-                if f.get("units", 0) > 0:
-                    f["current_value"] = round(f["units"] * nd["nav"], 2)
-                    f["pnl"] = round(f["current_value"] - f.get("invested", 0), 2)
-    return funds
+        idx = amfi_index()["by_isin"]
+        if f.get("isin") in idx:
+            f["scheme_code"] = idx[f["isin"]]["code"]
+        elif f.get("isin") and num(f.get("cas_nav")) > 0 or not f.get("scheme_code"):
+            f["scheme_code"] = resolve_scheme(f.get("name", ""), f.get("isin", ""), f.get("amfi", ""),
+                                              num(f.get("cas_nav")) or num(f.get("latest_nav")))
+        nd = fetch_latest_nav(f["scheme_code"]) if f.get("scheme_code") else {}
+        if nd:
+            f["latest_nav"], f["nav_date"] = nd["nav"], nd["date"]
+            if num(f.get("units")) > 0:
+                f["current_value"] = round(num(f["units"]) * nd["nav"], 2)
+                f["pnl"] = round(f["current_value"] - num(f.get("invested")), 2)
+            n += 1
+    return n
 
 
 def sync_to_finance(store: dict):
@@ -874,16 +951,11 @@ def sync_to_finance(store: dict):
         "nav_date":    f.get("nav_date", ""),
     } for f in funds]
     try:
-        from finance_advisor import fa_load, fa_save
-        # Load what's stored FIRST. Without this, opening Mutual Funds before the
-        # Wealth tab built a profile containing only mf_list and saved it over
-        # the user's real budget/assets/goals.
-        fa_load()
-        if not st.session_state.get("fa_hydrated"):
-            return                      # couldn't confirm stored data → don't write
-        fa_p = st.session_state.get("fa_profile", {})
-        fa_p["mf_list"] = fa_list
-        st.session_state.fa_profile = fa_p
+        from finance_advisor import fa_load, fa_save, set_profile
+        fa_load()                       # never write before the stored profile is known
+        if not st.session_state.get("fa_loaded"):
+            return
+        set_profile("mf_list", fa_list)
         fa_save()
     except Exception:
         _log.warning("MF → Finance sync skipped", exc_info=True)
@@ -970,35 +1042,6 @@ def page_mf_portfolio():
               </div></div>""", unsafe_allow_html=True)
         else:
             rh1, rh2 = st.columns([4, 1])
-            with rh2:
-                if st.button("🔄 Refresh NAVs", key="refresh_navs", width='stretch'):
-                    with st.spinner("Fetching live NAVs for all funds..."):
-                        updated = 0
-                        for acc_id, acc in store.get("accounts", {}).items():
-                            for f in acc.get("funds", []):
-                                isin = f.get("isin","")
-                                nm   = f.get("name","")
-                                sc   = f.get("scheme_code")
-                                # Resolve scheme_code if missing
-                                if not sc and isin:
-                                    res = search_funds(isin)
-                                    if res: sc = res[0]["schemeCode"]
-                                if not sc and nm:
-                                    res = search_funds(nm[:30])
-                                    if res: sc = res[0]["schemeCode"]
-                                if sc:
-                                    f["scheme_code"] = sc
-                                    nd = fetch_latest_nav(sc)
-                                    if nd:
-                                        f["latest_nav"]    = nd["nav"]
-                                        f["nav_date"]      = nd["date"]
-                                        f["current_value"] = round(f.get("units",0) * nd["nav"], 2)
-                                        f["pnl"]           = round(f["current_value"] - f.get("invested", 0), 2)
-                                        updated += 1
-                        store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
-                        save_store(store)
-                    st.success(f"✅ Updated NAVs for {updated} fund(s)")
-                    st.rerun()
             with rh1:
                 st.markdown(
                     f'<div style="font-size:11px;color:var(--text-muted);padding-top:6px;">'
@@ -1007,17 +1050,21 @@ def page_mf_portfolio():
                     unsafe_allow_html=True)
             with rh2:
                 if st.button("🔄 Refresh NAVs", key="ov_refresh", width='stretch'):
-                    for acc in accounts.values():
-                        acc["funds"] = refresh_navs(acc.get("funds", []))
-                    store["funds"]        = refresh_navs(store.get("funds", []))
-                    store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
-                    save_store(store)
-                    sync_to_finance(store)
-                    st.success("NAVs refreshed & synced to Finance Advisor!")
+                    with st.spinner("Fetching live NAVs…"):
+                        n = refresh_navs(store.get("funds", [])) + sum(
+                            refresh_navs(acc.get("funds", [])) for acc in accounts.values())
+                    from equitex_store import notify
+                    if n:
+                        store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
+                        if save_store(store):
+                            sync_to_finance(store)
+                            notify(f"Updated {n} of {len(funds)} fund(s).", "success")
+                    if n < len(funds):
+                        notify(f"{len(funds) - n} fund(s) couldn't be matched to a live NAV and keep their last known value.", "info")
                     st.rerun()
 
             total_inv  = sum(f.get("invested", 0) for f in funds)
-            total_cur  = sum(f.get("current_value", 0) for f in funds)
+            total_cur  = sum(fund_value(f) for f in funds)
             total_gain = total_cur - total_inv
             total_sip  = sum(f.get("sip", 0) for f in funds)
             ar_all     = abs_ret(total_inv, total_cur)
@@ -1057,14 +1104,7 @@ def page_mf_portfolio():
                             st.session_state[f"show_{ekey}"] = not cur
                     with c_del:
                         if st.button("✗", key=f"del_{acc_id}_{fi}_{fund_name[:10]}", help="Delete"):
-                            if acc_id == "manual":
-                                store["funds"] = [x for x in store.get("funds", [])
-                                                  if x.get("name") != fund_name]
-                            elif acc_id in accounts:
-                                accounts[acc_id]["funds"] = [
-                                    x for x in accounts[acc_id].get("funds", [])
-                                    if x.get("name") != fund_name
-                                ]
+                            fund_list(store, acc_id).pop(f["_idx"])
                             save_store(store)
                             sync_to_finance(store)
                             st.rerun()
@@ -1089,7 +1129,7 @@ def page_mf_portfolio():
                                 e_avg   = st.number_input("Avg Buy NAV (Rs)", value=float(f.get("avg_nav",0)), min_value=0.0, step=0.01, key=f"{ekey}_avg")
                             with ec:
                                 e_sip   = st.number_input("Monthly SIP (Rs)", value=float(f.get("sip",0)), min_value=0.0, step=100.0, key=f"{ekey}_sip")
-                                e_since = st.text_input("Invested Since", value=f.get("since",""),          key=f"{ekey}_since")
+                                e_since = st.text_input("Invested Since (MM/YYYY)", value=f.get("since",""),          key=f"{ekey}_since")
                                 e_cat   = st.selectbox("Category", MF_CATEGORIES,
                                             index=MF_CATEGORIES.index(f.get("category","Other")) if f.get("category","Other") in MF_CATEGORIES else len(MF_CATEGORIES)-1,
                                             key=f"{ekey}_cat")
@@ -1110,18 +1150,12 @@ def page_mf_portfolio():
                                         "avg_nav":       e_avg,
                                         "sip":           e_sip,
                                         "since":         e_since,
+                                        "since_date":    month_year_to_iso(e_since),
                                         "category":      e_cat,
                                     }
-                                    # Write back into store
-                                    if acc_id == "manual":
-                                        for x in store.get("funds", []):
-                                            if x.get("name") == fund_name:
-                                                x.update(updated)
-                                    elif acc_id in accounts:
-                                        for x in accounts[acc_id].get("funds", []):
-                                            if x.get("name") == fund_name:
-                                                x.update(updated)
-                                        store["accounts"] = accounts
+                                    if e_units != num(f.get("units")) or e_inv != num(f.get("invested")):
+                                        updated["flows"] = []      # statement transactions no longer match
+                                    fund_list(store, acc_id)[f["_idx"]].update(updated)
                                     save_store(store)
                                     sync_to_finance(store)
                                     st.session_state[f"show_{ekey}"] = False
@@ -1163,15 +1197,7 @@ def page_mf_portfolio():
                         )
                     with sc3:
                         if st.button("✓", key=f"sip_save_{acc_id}_{si}", help="Save SIP"):
-                            if acc_id == "manual":
-                                for x in store.get("funds", []):
-                                    if x.get("name") == fund_name:
-                                        x["sip"] = new_sip
-                            elif acc_id in accounts:
-                                for x in accounts[acc_id].get("funds", []):
-                                    if x.get("name") == fund_name:
-                                        x["sip"] = new_sip
-                                store["accounts"] = accounts
+                            fund_list(store, acc_id)[f["_idx"]]["sip"] = new_sip
                             save_store(store)
                             sync_to_finance(store)
                             st.rerun()
@@ -1237,11 +1263,11 @@ def page_mf_portfolio():
                         <span style="font-size:13px;font-weight:700;color:var(--text-primary);">
                           {esc(acc.get("relation",""))} — {esc(acc.get("name",""))}</span>
                         <span class="mf-tag" style="background:var(--bg-card);
-                          color:var(--accent-blue);border:1px solid var(--border);">{src}</span>
+                          color:var(--accent-blue);border:1px solid var(--border);">{esc(src)}</span>
                       </div>
                       <div style="font-size:11px;color:var(--text-muted);">
                         PAN: {mask_pan(acc.get("pan"))} · {len(af)} funds · Inv: {fmt(ai)} · Cur: {fmt(ac2)}
-                        {f" · Period: {stmt}" if stmt else ""}
+                        {f" · Period: {esc(stmt)}" if stmt.strip(" to") else ""}
                       </div></div>""", unsafe_allow_html=True)
                 with ca2:
                     st.markdown(f'<div style="padding:8px 0;font-size:13px;font-weight:700;'
@@ -1301,7 +1327,7 @@ def page_mf_portfolio():
         st.markdown("### Step 1 — Upload your CAS statement")
         st.markdown('<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">Your real CDSL/NSDL Consolidated Account Statement is a <b>PDF</b> — that\'s what you\'ll usually want. Excel is also supported if you\'ve exported your holdings that way instead.</div>', unsafe_allow_html=True)
 
-        cas_format = st.radio("Format", ["📄 PDF (CDSL/NSDL CAS)", "📊 Excel"],
+        cas_format = st.radio("Format", ["📄 PDF (CDSL/NSDL/CAMS/KFintech CAS)", "📊 Excel"],
                                horizontal=True, key="cas_format_choice", label_visibility="collapsed")
 
         if cas_format.startswith("📄"):
@@ -1361,7 +1387,23 @@ def page_mf_portfolio():
             with st.expander(f"Preview {ns} funds", expanded=False):
                 for folio in pc.get("folios",[]):
                     for s in folio.get("schemes",[]):
-                        st.write(f"• {s.get('scheme','')} — {s.get('units',0)} units — Rs {s.get('cost',0):,.0f} invested")
+                        st.write(f"• {s.get('scheme','')} — {s.get('units',0)} units — {fmt(s.get('cost',0))} invested")
+
+            # A PDF belongs to one person: match by PAN, then name, and let the user decide.
+            target, new_name, new_rel = None, "", "Self"
+            if not any(fo.get("_account_id") for fo in pc.get("folios", [])):
+                ids = [None] + list(accounts)
+                pan, nm = inv.get("pan", ""), inv.get("name", "").strip().lower()
+                guess = next((a for a in accounts if pan and accounts[a].get("pan") == pan), None) \
+                    or next((a for a in accounts if nm and accounts[a].get("name", "").strip().lower() == nm), None)
+                target = st.selectbox("Import into", ids, index=ids.index(guess), key="cas_target",
+                    format_func=lambda a: "New account" if a is None else f"{accounts[a].get('relation','')} — {accounts[a].get('name','')}")
+                if target is None:
+                    na, nb = st.columns(2)
+                    with na: new_name = st.text_input("Account holder", value=inv.get("name", ""), key="cas_new_name")
+                    with nb: new_rel = st.selectbox("Relation", ACCOUNT_RELATIONS, key="cas_new_rel")
+            st.caption("Funds already in the account are updated to this statement; your SIPs, dates and categories are kept. "
+                       "Funds missing from the statement are left as they are — delete them if you have sold them.")
 
             col1, col2 = st.columns([1,4])
             with col1:
@@ -1371,12 +1413,12 @@ def page_mf_portfolio():
                             new_funds = cas_to_funds(pc)
 
                         if not new_funds:
-                            st.error(f"cas_to_funds returned 0 funds!")
+                            st.error("No funds with units were found in this file.")
                         else:
                             inv_info   = pc.get("investor", {})
                             per        = pc.get("statement_period", {})
                             period_str = f"{per.get('from','')} to {per.get('to','')}"
-                            total_added = 0
+                            total_added = total_updated = 0
 
                             # Group by account
                             by_acc = {}
@@ -1387,22 +1429,21 @@ def page_mf_portfolio():
                                 ff       = flist[0]
                                 imp_name = ff.get("_import_account_name", imp_id)
                                 imp_rel  = ff.get("_import_relation", "Self")
+                                if imp_id == "SELF":           # PDF: use the choice made above
+                                    imp_name, imp_rel = new_name.strip() or "My Holdings", new_rel
 
                                 # Find or create account
-                                mid = None
+                                mid = target if imp_id == "SELF" else None
                                 for eid, ea in accounts.items():
-                                    if ea.get("name","").lower() == imp_name.lower():
+                                    if not mid and ea.get("name","").lower() == imp_name.lower():
                                         mid = eid; break
                                 if not mid:
-                                    import time
                                     mid = f"mf_{imp_id}_{int(time.time())}"
                                     accounts[mid] = {
                                         "name":             imp_name,
                                         "relation":         imp_rel,
                                         "pan":              inv_info.get("pan",""),
-                                        "email":            inv_info.get("email",""),
-                                        "mobile":           inv_info.get("mobile",""),
-                                        "source":           "Excel Template",
+                                        "source":           pc.get("file_type") or "Import",
                                         "statement_period": period_str,
                                         "import_date":      str(__import__("datetime").date.today()),
                                         "funds":            [],
@@ -1410,26 +1451,21 @@ def page_mf_portfolio():
 
                                 # Add funds
                                 clean    = [{k:v for k,v in f.items() if not k.startswith("_import_")} for f in flist]
-                                existing = accounts[mid]["funds"]
-                                ex_names = {f["name"].lower() for f in existing}
-                                for f in clean:
-                                    if f["name"].lower() not in ex_names:
-                                        existing.append(f)
-                                        total_added += 1
-                                accounts[mid]["funds"] = existing
+                                added, updated = merge_funds(accounts[mid].setdefault("funds", []), clean)
+                                total_added += added; total_updated += updated
+                                accounts[mid]["statement_period"] = period_str
 
                             # Save
                             store["accounts"] = accounts
                             store["last_refresh"] = str(__import__("datetime").datetime.now().strftime("%d %b %Y %H:%M"))
-                            save_store(store)
-
-                            sync_to_finance(store)
+                            if save_store(store):
+                                sync_to_finance(store)
+                                st.session_state["_import_ok"] = f"✅ {total_added} fund(s) added, {total_updated} updated."
                             st.session_state.pop("_cas_parsed", None)
                             st.session_state.pop("_cas_is_excel", None)
-                            st.session_state["_import_ok"] = f"✅ {total_added} fund(s) imported for {list(accounts.values())[-1].get('name','')} — live NAVs fetched automatically (not the statement's old NAV)."
                             st.rerun()
 
-                    except Exception as _e:
+                    except Exception:
                         _log.error("MF import failed", exc_info=True)
                         st.error("❌ Something went wrong while importing. Please check the file and try again.")
 
@@ -1577,20 +1613,20 @@ def page_mf_portfolio():
         history = []
         if sc:
             with st.spinner("Loading NAV history..."):
-                history = fetch_nav_history(sc, 365)
+                history = fetch_nav_history(sc)
 
         inv  = f.get("invested", 0)
         cur  = f.get("current_value", inv)
         units= f.get("units", 0)
         sip  = f.get("sip", 0)
         ar   = abs_ret(inv, cur)
-        xi   = xirr_est(inv, cur, sip, f.get("since_date",""))
+        xi, xi_basis = fund_xirr(f)
         gc   = color_ret(ar)
 
         st.markdown(f"""<div class="mf-card">
           <div style="font-size:15px;font-weight:700;color:var(--text-primary);margin-bottom:12px;">
-            {f.get('name','')}
-            {f'<span class="mf-tag" style="background:var(--bg-secondary);color:var(--accent-blue);border:1px solid var(--border);margin-left:10px;">{f.get("category","")}</span>' if f.get("category") else ''}
+            {esc(f.get('name',''))}
+            {f'<span class="mf-tag" style="background:var(--bg-secondary);color:var(--accent-blue);border:1px solid var(--border);margin-left:10px;">{esc(f.get("category",""))}</span>' if f.get("category") else ''}
           </div>
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;">
             <div><div class="mf-hdr">INVESTED</div>
@@ -1607,16 +1643,19 @@ def page_mf_portfolio():
               <div style="font-size:14px;font-weight:700;">Rs {f.get('latest_nav',0):.4f}</div></div>
             <div><div class="mf-hdr">AVG COST NAV</div>
               <div style="font-size:14px;font-weight:700;">Rs {f.get('avg_nav',0):.4f}</div></div>
-            <div><div class="mf-hdr">EST. XIRR</div>
-              <div style="font-size:14px;font-weight:700;color:{color_ret(xi)};">{xi:+.2f}%</div></div>
+            <div><div class="mf-hdr">{"XIRR" if xi_basis == "transactions" else "EST. XIRR"}</div>
+              <div style="font-size:14px;font-weight:700;color:{color_ret(xi or 0)};">{f"{xi:+.2f}%" if xi is not None else "—"}</div></div>
           </div></div>""", unsafe_allow_html=True)
+
+        if xi is None:
+            st.caption("Add an 'Invested Since' date to this fund (Overview → ✏️) to see its yearly return.")
 
         if history:
             st.markdown('<div class="mf-hdr" style="margin:12px 0 6px;">PERIOD RETURNS</div>',
                         unsafe_allow_html=True)
             pcols = st.columns(5)
             for col, (lbl, d) in zip(pcols, [("1W",7),("1M",30),("3M",90),("6M",180),("1Y",365)]):
-                ret = nav_period_ret(history, min(d, len(history)))
+                ret = nav_period_ret(history, d)
                 with col:
                     st.markdown(
                         metric_card(lbl, f"{ret:+.2f}%" if ret is not None else "N/A",
@@ -1646,7 +1685,7 @@ def page_mf_portfolio():
                         title=f"1-Year NAV — {f.get('name','')[:40]}",
                         height=260, margin=dict(l=10,r=10,t=40,b=10),
                         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                        font=dict(color="#a8b8cc", size=11),
+                        font=dict(color="#4A5A56", size=11),
                         xaxis=dict(gridcolor="rgba(100,120,150,0.15)"),
                         yaxis=dict(gridcolor="rgba(100,120,150,0.15)", tickprefix="Rs"),
                         showlegend=False,
@@ -1658,7 +1697,7 @@ def page_mf_portfolio():
         if sip > 0:
             st.markdown('<div class="mf-hdr" style="margin:12px 0 6px;">SIP PROJECTION</div>',
                         unsafe_allow_html=True)
-            annual = max(6.0, xi) / 100
+            annual = min(15.0, max(6.0, xi if xi is not None else 10.0)) / 100   # keep long projections realistic
             mr     = annual / 12
             sp2 = st.columns(5)
             for col, yr in zip(sp2, [1,3,5,10,15]):
@@ -1669,7 +1708,7 @@ def page_mf_portfolio():
                                             sub=f"@{annual*100:.1f}%"),
                                 unsafe_allow_html=True)
 
-        _fund_signals(f, ar, xi, history)
+        _fund_signals(f, ar, xi, history, xi_basis)
 
 
 # ── Donut chart helper ────────────────────────────────────────
@@ -1691,7 +1730,7 @@ def _donut(funds):
             marker=dict(colors=colors[:len(labels)],
                         line=dict(color="rgba(0,0,0,0.3)", width=1)),
             textinfo="label+percent",
-            textfont=dict(size=10, color="#a8b8cc"),
+            textfont=dict(size=10, color="#4A5A56"),
         ))
         fig.update_layout(
             annotations=[dict(text=f"<b>{fmt(total)}</b>", x=0.5, y=0.5,
@@ -1706,20 +1745,22 @@ def _donut(funds):
 
 
 # ── Fund signals ──────────────────────────────────────────────
-def _fund_signals(f, ar, xi, history):
+def _fund_signals(f, ar, xi, history, xi_basis=None):
     st.markdown('<div class="mf-hdr" style="margin:12px 0 6px;">QUICK ANALYSIS</div>',
                 unsafe_allow_html=True)
     signals = []
-    if xi >= 15:
+    if xi is None:
+        pass
+    elif xi >= 15:
         signals.append(("✅","Strong returns",f"XIRR {xi:.1f}% — above equity benchmarks","green"))
     elif xi >= 10:
         signals.append(("🟡","Decent returns",f"XIRR {xi:.1f}% — in line with long-term equity average","gold"))
     elif xi >= 0:
         signals.append(("⚠️","Below-average",f"XIRR {xi:.1f}% — review if this matches your goals","red"))
     else:
-        signals.append(("🔴","Negative returns",f"XIRR {xi:.1f}% — consider exit if fundamentals haven't changed","red"))
+        signals.append(("🔴","Negative returns",f"XIRR {xi:.1f}% — review whether this fund still fits your goals","red"))
 
-    if len(history) >= 90:
+    if history:
         r1 = nav_period_ret(history, 30)
         r3 = nav_period_ret(history, 90)
         if r1 is not None and r3 is not None:
@@ -1730,7 +1771,7 @@ def _fund_signals(f, ar, xi, history):
                                 f"1M: {r1:+.2f}% · 3M: {r3:+.2f}% — could recover; check AMC news","gold"))
 
     if f.get("sip", 0) > 0:
-        signals.append(("✅","Active SIP",f"Rs {f['sip']:,}/mo — rupee cost averaging in effect","green"))
+        signals.append(("✅","Active SIP",f"{fmt(f['sip'])}/mo — rupee cost averaging in effect","green"))
     else:
         signals.append(("💡","No SIP linked","Consider starting a SIP for rupee cost averaging","blue"))
 
@@ -1739,14 +1780,15 @@ def _fund_signals(f, ar, xi, history):
     rows = "".join(
         f'<div style="display:flex;gap:12px;padding:9px 0;border-bottom:1px solid var(--border);">'
         f'<div style="font-size:16px;line-height:1;">{icon}</div>'
-        f'<div><div style="font-size:12px;font-weight:600;color:{cm.get(c, "var(--text-primary)}")}">'
+        f'<div><div style="font-size:12px;font-weight:600;color:{cm.get(c, "var(--text-primary)")}">'
         f'{title}</div>'
         f'<div style="font-size:11px;color:var(--text-secondary);margin-top:1px;">{detail}</div>'
         f'</div></div>'
         for icon, title, detail, c in signals
     )
     st.markdown(f'<div class="mf-card">{rows}</div>', unsafe_allow_html=True)
-    st.caption("XIRR is an estimate. Past returns don't guarantee future performance.")
+    st.caption(("XIRR is calculated from the transactions in your statement. " if xi_basis == "transactions" else
+                "XIRR is estimated from the start date and SIP amount you entered. " if xi_basis else "") + "Past returns don't guarantee future performance.")
 
 
 # ── Backwards-compat exports for finance_advisor.py ──────────
@@ -1761,7 +1803,8 @@ def set_mf_portfolio(port: dict):
     save_store(store)
 
 def _refresh_all_navs(funds: list) -> list:
-    return refresh_navs(funds)
+    refresh_navs(funds)
+    return funds
 
 def sync_mf_to_finance(port: dict):
     sync_to_finance(get_store())

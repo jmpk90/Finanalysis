@@ -1,11 +1,12 @@
-streamlit>=1.50.0        # st.button/form_submit_button(width="stretch") needs a recent release
-yfinance>=0.2.36
-pandas>=2.0.0
-numpy>=1.26.0
-plotly>=5.18.0
-requests>=2.31.0
-openpyxl>=3.1.2
-pypdf>=4.0.0
-pdfplumber>=0.11.0
-supabase>=2.4.0
-casparser                # optional: better CAS PDF parsing (app falls back to regex without it)
+# Exact versions this release was tested with. Upgrade deliberately and re-run the tests.
+streamlit==1.69.0
+yfinance==1.9.0
+pandas==3.1.2
+numpy==2.5.5
+plotly==7.3.0
+requests==2.34.2
+openpyxl==3.1.5
+pypdf==7.4.2
+pdfplumber==0.11.11
+supabase==2.34.3
+casparser==1.5.1          # reads CAMS / KFintech statements

@@ -1,0 +1,69 @@
+# EQUITEX PRO — security & UI patch
+
+## Data-loss fix
+- `mf_module.sync_to_finance` now loads the stored profile first (`fa_load`) and aborts if it can't confirm it.
+- `finance_advisor.fa_save` never writes until the stored profile is known; it merges instead of replacing.
+- `equitex_store._table_save` refuses to write to a table whose last load failed (network blip can't wipe data).
+
+## Security
+- Accounts: SHA-256 based synthetic id (no more collisions / empty ids for non-Latin names). Legacy accounts still log in.
+- Password min 8, can't equal the profile name; login throttle (5 failures → 60 s lock); no-recovery warning shown at signup.
+- Logout and login wipe ALL session state (profile, portfolios, MF data, Groq key).
+- User-supplied text (names, assets, goals, loans, funds, accounts) is HTML-escaped before `unsafe_allow_html`.
+- No tracebacks, file paths or raw exception text shown to users; full details go to server logs with a short ref ID.
+- Backup restore validates structure and size.
+- `supabase_setup.sql` added: RLS forced on, anon revoked, 4 per-user policies per table.
+
+## UI
+- 9 split `<div>` wrappers (opened in one `st.markdown`, closed in another — they never wrapped the widgets) converted to `st.container(border=True)`.
+- Login/Create Profile now use forms (Enter submits), branded card, consistent styling.
+- `_polish_css()`: unified containers, forms, buttons, focus rings, mobile padding.
+
+## Design slice 1 (navigation, headers, Wealth tabs, Portfolio header)
+- Top radio navbar replaced by a navy sidebar (brand, Dashboard/Portfolio/Wealth/Budget/AI Advisor, Add portfolio, portfolio list, profile + log out).
+- Shared page header (eyebrow + serif title) on Dashboard, Portfolio, Wealth, Budget, AI Advisor.
+- Quiet text tabs with green underline everywhere; emoji removed from the main tab labels.
+- Primary buttons fixed for current Streamlit test-ids (they were rendering as plain outlines).
+- Wealth: Overview · Profile · Assets · Liabilities · Goals · Projections (Excel import moved into Profile, holdings editor into Assets).
+- Portfolio: four stat cards (holdings, invested, current value, P&L) and full-label toolbar buttons with icons.
+- Fixed a navigation bug: "Analyze" link set main_nav to a value that was not in the radio options.
+
+## Fixes after first run
+- Sidebar can be re-opened: the header toolbar is no longer hidden (only the Deploy/menu items are).
+- Login now survives a page refresh (refresh token + profile name in a browser cookie; cleared on log out).
+- Supabase refresh-token rotation handled, so sessions no longer break after ~1 hour.
+- `.streamlit/config.toml` added: light base theme + navy sidebar theme so text is always readable.
+
+---
+
+# Release: review fixes
+
+## Before you deploy
+1. Download a backup from the current app.
+2. Run `supabase_setup.sql` again (safe to repeat; it adds `updated_at` if missing).
+3. Deploy every file, including the new `equitex_core.py` and `.streamlit/config.toml`. Tested on Python 3.13.
+4. On the Portfolio page, open "Check or correct tickers" → "Re-match all"; on Mutual Funds, press "Refresh NAVs". This repairs links made by older versions.
+
+## Data safety
+- Data is read once per session. If any of it can't be read, the app pauses with "Try again" instead of continuing with blanks.
+- Saves are version-checked: another tab or device can no longer be overwritten.
+- Profiles without a name load correctly; template import merges and asks first; restore is validated, confirmed and runs once.
+- A backup is refused rather than produced empty; damaged data no longer blocks the app.
+- Copying a month makes a real copy; holder name is kept; Clear / Load sample ask first.
+
+## Numbers
+- One net-worth calculation (`net_worth_summary`) for every page. Unpriced holdings count at cost.
+- Tickers matched by ISIN or exact name; guesses are flagged for confirmation. Fractional quantities kept.
+- Funds matched by ISIN (AMFI list); a name match must agree on Direct/Regular, Growth/IDCW and NAV.
+- XIRR from statement transactions where available, otherwise estimated from the start date, otherwise blank.
+- Statement re-import updates funds; PDFs go to the account you choose; CAMS/KFintech read through casparser.
+- Loan balances include interest; NPS no longer counted twice; size bands and dividend yield corrected.
+
+## Behaviour
+- No invented news. One score and one BUY/HOLD/AVOID rule everywhere (70 / 50), independent of the chart period.
+- AI scope selector works; the AI gets real figures and the page says what is sent.
+- Analyzer picks any match; hide-values covers all pages; failed lookups are not cached.
+- Login lock survives a refresh; "Keep me signed in" is optional; names and AI replies escaped; no raw errors shown.
+
+## Tests
+`pip install pytest && python -m pytest tests` (no network or database needed)

@@ -1,0 +1,308 @@
+"""EQUITEX design system — theme, components, tables and charts.
+
+All visual decisions live here. Pages say WHAT to show; this file decides how it looks.
+Green and red mean gain and loss, and nothing else. Blue is the only accent.
+"""
+import html as _html
+
+import pandas as pd
+import streamlit as st
+
+from equitex.core import inr, inr_short, num
+
+BG, PANEL, RAISED, LINE = "#0F1318", "#151A21", "#1C232C", "#28313C"
+TEXT, SOFT, MUTED = "#E8ECF1", "#AAB5C1", "#8894A2"
+ACCENT, UP, DOWN, WARN = "#5B9DF5", "#3DBB8A", "#EC6A70", "#DDA63F"
+# Categorical series, fixed order (validated for colour-blind separation on PANEL).
+SERIES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9")
+MASK = "••••••"
+
+# Same values as .streamlit/config.toml. Enforced from code as well: that folder is hidden,
+# so it is easily missed when uploading, and an older light theme there would clash.
+_THEME = {
+    "base": "dark", "primaryColor": ACCENT, "backgroundColor": BG, "secondaryBackgroundColor": RAISED,
+    "textColor": TEXT, "borderColor": LINE, "baseRadius": "6px", "baseFontSize": 14, "showWidgetBorder": True,
+    "font": "IBM Plex Sans:https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap",
+    "headingFont": "IBM Plex Sans", "dataframeHeaderBackgroundColor": PANEL, "dataframeBorderColor": LINE,
+    "greenColor": UP, "redColor": DOWN, "linkColor": ACCENT,
+}
+
+
+_SIDEBAR = {"backgroundColor": "#0B0E12", "secondaryBackgroundColor": RAISED, "textColor": TEXT, "primaryColor": ACCENT, "borderColor": LINE}
+
+
+def ensure_theme():
+    """Runs once per server start in practice: afterwards nothing differs."""
+    from streamlit import config
+    changed = False
+    for section, values in (("theme", _THEME), ("theme.sidebar", _SIDEBAR)):
+        for k, v in values.items():
+            try:
+                if config.get_option(f"{section}.{k}") != v:
+                    config.set_option(f"{section}.{k}", v)
+                    changed = True
+            except Exception:
+                pass                               # option unknown to this Streamlit version
+    if changed and not st.session_state.get("_theme_sent"):
+        st.session_state._theme_sent = True
+        st.rerun()                                 # the browser receives the theme at the start of a run
+
+
+_CSS = f"""<style>
+:root {{
+  --bg-primary:{BG}; --bg-card:{PANEL}; --bg-secondary:{RAISED}; --bg-input:{RAISED}; --bg-card-hover:{RAISED};
+  --border:{LINE}; --border-bright:#3A4552;
+  --text-primary:{TEXT}; --text-secondary:{SOFT}; --text-muted:{MUTED};
+  --accent-blue:{ACCENT}; --accent-green:{UP}; --accent-red:{DOWN}; --accent-amber:{WARN};
+  --accent-gold:{TEXT}; --accent-cyan:{TEXT}; --accent-purple:{TEXT};
+}}
+/* layout */
+.block-container {{ padding:2.2rem 2.2rem 4rem !important; max-width:1480px; }}
+[data-testid="stHeader"] {{ background:transparent; height:2.2rem; }}
+#MainMenu, footer, [data-testid="stMainMenu"], [data-testid="stAppDeployButton"], [data-testid="stToolbarActions"] {{ display:none !important; }}
+[data-testid="stMain"] [data-testid="stVerticalBlock"] {{ gap:.85rem; }}
+.stApp {{ font-variant-numeric:tabular-nums; }}
+[data-testid="stMarkdownContainer"]:has(> div, > * > div) {{ margin-bottom:0 !important; }}
+/* tabs built by ui.tabs() draw their content below, so their own empty panel takes no room */
+[role="tabpanel"]:not(:has([data-testid="stElementContainer"])) {{ display:none; }}
+/* no grey-out while a click is processed; the thin bar at the top shows activity */
+[data-stale="true"] {{ opacity:1 !important; transition:none !important; }}
+/* sidebar */
+[data-testid="stSidebar"] {{ background:#0B0E12; border-right:1px solid {LINE}; }}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {{ gap:.35rem; }}
+.eq-brand {{ display:flex; align-items:center; gap:10px; padding:0 6px 18px; font-size:15px; font-weight:600; letter-spacing:.02em; color:{TEXT}; }}
+.st-key-main_nav, .st-key-main_nav [data-testid="stRadio"], .st-key-main_nav [role="radiogroup"], .st-key-main_nav [role="radiogroup"] > div {{ width:100%; }}
+.st-key-main_nav [role="radiogroup"] {{ gap:2px; }}
+.st-key-main_nav [role="radiogroup"] label {{ width:100%; padding:7px 10px; border-radius:6px; margin:0; cursor:pointer; }}
+.st-key-main_nav [data-testid="stRadioOption"] > div > div:not([data-testid]) {{ display:none; }}
+.st-key-main_nav [role="radiogroup"] label:hover {{ background:{PANEL}; }}
+.st-key-main_nav [data-selected="true"] label {{ background:{RAISED} !important; }}
+.st-key-main_nav [role="radiogroup"] p {{ color:{SOFT}; font-size:14px; }}
+.st-key-main_nav [data-selected="true"] p {{ color:{TEXT}; font-weight:500; }}
+.st-key-main_nav [role="radiogroup"] label:has(input:focus-visible) {{ outline:2px solid {ACCENT}; }}
+.eq-sb-label {{ font-size:12px; color:{MUTED}; padding:18px 10px 4px; }}
+[class*="st-key-pfnav_"] button {{ justify-content:flex-start; padding:5px 10px; min-height:32px; width:100%; }}
+[class*="st-key-pfnav_"] button:hover {{ background:{PANEL}; }}
+.eq-user {{ font-size:13px; color:{SOFT}; padding:16px 10px 4px; border-top:1px solid {LINE}; margin-top:14px; }}
+/* headings */
+.eq-ph {{ display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }}
+.eq-ph .t {{ font-size:22px; font-weight:600; line-height:1.3; color:{TEXT}; letter-spacing:-.01em; }}
+.eq-ph span {{ font-size:13px; color:{MUTED}; }}
+.eq-sec {{ display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-top:10px; }}
+.eq-sec b {{ font-size:15px; font-weight:600; color:{TEXT}; }} .eq-sec span {{ font-size:12px; color:{MUTED}; }}
+/* panels */
+.eq-panel, .t-card, .mf-card {{ background:{PANEL}; border:1px solid {LINE}; border-radius:8px; padding:16px 18px; }}
+[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"], [data-testid="stExpander"] details {{ background:{PANEL}; border-color:{LINE} !important; border-radius:8px; }}
+/* figure strip */
+.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{LINE}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
+.eq-kpi {{ background:{PANEL}; padding:13px 16px 14px; min-width:0; }}
+.eq-kpi .l {{ font-size:12px; color:{MUTED}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+.eq-kpi .v {{ font-size:20px; font-weight:600; color:{TEXT}; margin-top:4px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+.eq-kpi .s {{ font-size:12px; color:{SOFT}; margin-top:3px; }}
+.up, .eq-kpi .up {{ color:{UP} !important; }} .down, .eq-kpi .down {{ color:{DOWN} !important; }} .warn, .eq-kpi .warn {{ color:{WARN} !important; }}
+/* hero */
+.eq-hero {{ display:grid; grid-template-columns:minmax(240px,1fr) 2fr; gap:36px; align-items:center; padding:22px 24px; }}
+.eq-hero .l {{ font-size:13px; color:{MUTED}; }} .eq-hero .v {{ font-size:38px; font-weight:600; letter-spacing:-.02em; line-height:1.15; margin:4px 0 6px; color:{TEXT}; }}
+.eq-hero .s {{ font-size:13px; color:{SOFT}; }}
+.eq-stack {{ display:flex; gap:2px; height:12px; }} .eq-stack i {{ display:block; border-radius:2px; min-width:3px; }}
+.eq-legend {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px 22px; margin-top:16px; }}
+.eq-legend div {{ font-size:13px; color:{SOFT}; }} .eq-legend i {{ display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:7px; }}
+.eq-legend b {{ display:block; color:{TEXT}; font-weight:500; margin:2px 0 0 15px; }}
+/* bar list */
+.eq-bars {{ display:grid; grid-template-columns:minmax(80px,max-content) 1fr auto; gap:13px 14px; align-items:center; font-size:13px; }}
+.eq-bar {{ display:contents; color:{SOFT}; }}
+.eq-bar .t {{ height:6px; background:{RAISED}; border-radius:3px; }} .eq-bar .t i {{ display:block; height:100%; border-radius:3px; }}
+.eq-bar b {{ color:{TEXT}; font-weight:500; text-align:right; }} .eq-bar span {{ max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+/* rows and notes */
+.eq-row {{ display:flex; gap:12px; align-items:baseline; padding:9px 0; border-bottom:1px solid {LINE}; font-size:13px; color:{SOFT}; }}
+.eq-row:last-child {{ border-bottom:0; }} .eq-row b {{ color:{TEXT}; font-weight:500; }}
+.eq-tag {{ display:inline-block; font-size:12px; font-weight:600; padding:2px 9px; border-radius:4px; background:{RAISED}; color:{SOFT}; }}
+.eq-tag.up {{ background:rgba(61,187,138,.14); }} .eq-tag.down {{ background:rgba(236,106,112,.14); }} .eq-tag.warn {{ background:rgba(221,166,63,.14); }}
+.info-block, .warn-block, .ok-block, .danger-block {{ background:{PANEL}; border:1px solid {LINE}; border-radius:6px; padding:10px 14px; font-size:13px; color:{SOFT}; line-height:1.55; }}
+.warn-block b, .info-block b {{ color:{TEXT}; }} .danger-block {{ border-color:rgba(236,106,112,.45); }} .warn-block {{ border-color:rgba(221,166,63,.4); }}
+.eq-empty {{ text-align:center; padding:56px 20px; color:{SOFT}; font-size:14px; }} .eq-empty b {{ display:block; color:{TEXT}; font-size:16px; font-weight:600; margin-bottom:6px; }}
+/* widgets: config.toml does the colours, this only tightens */
+.stButton button, .stDownloadButton button, [data-testid="stPopover"] button, [data-testid="stFormSubmitButton"] button {{ min-height:36px; padding:.3rem .8rem; }}
+.stButton button p, .stDownloadButton button p, [data-testid="stPopover"] button p {{ font-size:13px; font-weight:500; white-space:nowrap; }}
+.stApp button[kind^="primary"] {{ color:#08111F !important; font-weight:600; }} .stApp button[kind^="primary"] * {{ color:#08111F !important; }}
+[data-testid="stWidgetLabel"] p {{ font-size:13px; color:{SOFT}; }}
+[data-testid="stTabs"] [role="tab"] p {{ font-size:14px; }}
+[data-testid="stCaptionContainer"] {{ opacity:1 !important; }} [data-testid="stCaptionContainer"] p {{ color:{MUTED}; font-size:13px; }}
+[data-testid="stTooltipContent"], [data-testid="stTooltipContent"] * {{ color:{TEXT} !important; }}
+.stApp button[kind^="primary"]:hover {{ background:#7DB2F8 !important; border-color:#7DB2F8 !important; }}
+@media (max-width:760px) {{
+  .block-container {{ padding:2.6rem 1rem 3rem !important; }} .eq-hero {{ grid-template-columns:1fr; gap:20px; padding:18px; }}
+  .eq-hero .v {{ font-size:31px; }} .eq-kpi .v {{ font-size:17px; }} .eq-kpis {{ grid-template-columns:repeat(2,1fr); }}
+}}
+@media (prefers-reduced-motion:reduce) {{ * {{ transition:none !important; animation-duration:.01s !important; }} }}
+</style>"""
+
+LOGO = (f'<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="6" fill="{ACCENT}"/>'
+        '<path d="M6.5 18.5v-5M11 18.5V10M15.5 18.5v-6M20 18.5V7" stroke="#08111F" stroke-width="2.4" stroke-linecap="round"/></svg>')
+
+
+def inject():
+    ensure_theme()
+    st.html(_CSS)
+
+
+# ── Values ────────────────────────────────────────────────────────
+def esc(v):
+    return _html.escape("" if v is None else str(v), quote=True)
+
+
+def hidden():
+    return st.session_state.get("values_hidden", True)
+
+
+def money(v, signed=False):
+    return MASK if hidden() else inr(v, signed)
+
+
+def short(v, signed=False):
+    return MASK if hidden() else inr_short(v, signed).replace(" ", "\u00a0")     # keep the unit with its number
+
+
+def pct(v, signed=True, d=1):
+    if v is None or pd.isna(v):
+        return "—"
+    return f"{'−' if v < 0 else '+' if signed and v > 0 else ''}{abs(v):.{d}f}%"
+
+
+def tone(v):
+    return "" if not v or pd.isna(v) else ("up" if v > 0 else "down")
+
+
+SIGNAL_TONE = {"BUY": "up", "HOLD": "warn", "AVOID": "down"}
+
+
+# ── Components ────────────────────────────────────────────────────
+def _md(s):
+    st.markdown(s, unsafe_allow_html=True)
+
+
+def page_header(title, note=""):
+    _md(f'<div class="eq-ph"><div class="t" role="heading" aria-level="1">{esc(title)}</div><span>{esc(note)}</span></div>')
+
+
+def section(title, note=""):
+    _md(f'<div class="eq-sec"><b>{esc(title)}</b><span>{esc(note)}</span></div>')
+
+
+def kpis(items):
+    """items: (label, value, sub, tone). Tone colours the value; '' leaves it neutral."""
+    cells = "".join(
+        f'<div class="eq-kpi"><div class="l">{esc(l)}</div><div class="v {t}">{esc(v)}</div>'
+        + (f'<div class="s">{esc(s)}</div>' if s else "") + "</div>" for l, v, s, t in items)
+    _md(f'<div class="eq-kpis">{cells}</div>')
+
+
+def tag(text, t=""):
+    return f'<span class="eq-tag {t}">{esc(text)}</span>'
+
+
+def bars(rows, color=ACCENT, scale=None):
+    """rows: (label, number, text[, colour])"""
+    top = scale or max((num(r[1]) for r in rows), default=0) or 1
+    _md('<div class="eq-panel eq-bars">' + "".join(
+        f'<div class="eq-bar"><span title="{esc(r[0])}">{esc(r[0])}</span><div class="t">'
+        f'<i style="width:{min(100, max(0, num(r[1]) / top * 100)):.1f}%;background:{r[3] if len(r) > 3 else color}"></i></div>'
+        f'<b>{esc(r[2])}</b></div>' for r in rows) + "</div>")
+
+
+def rows(items):
+    """items: ready-made safe HTML, one per row"""
+    _md('<div class="eq-panel" style="padding:6px 18px">' + "".join(f'<div class="eq-row">{i}</div>' for i in items) + "</div>")
+
+
+def empty(title, text):
+    _md(f'<div class="eq-panel eq-empty"><b>{esc(title)}</b>{esc(text)}</div>')
+
+
+def hero(label, value, sub, parts):
+    """parts: (name, number, colour)"""
+    total = sum(p[1] for p in parts) or 1
+    stack = "".join(f'<i style="flex:{p[1] / total:.4f} 1 0;background:{p[2]}"></i>' for p in parts)
+    legend = "".join(f'<div><i style="background:{p[2]}"></i>{esc(p[0])} {p[1] / total * 100:.0f}%<b>{esc(short(p[1]))}</b></div>' for p in parts)
+    right = f'<div><div class="eq-stack">{stack}</div><div class="eq-legend">{legend}</div></div>' if parts else ""
+    _md(f'<div class="eq-panel eq-hero"><div><div class="l">{esc(label)}</div><div class="v">{esc(value)}</div>'
+        f'<div class="s">{esc(sub)}</div></div>{right}</div>')
+
+
+def tabs(labels, key):
+    """Only the open tab is computed. Use: `if t[0].open:`"""
+    if key in st.session_state and st.session_state[key] not in labels:
+        del st.session_state[key]
+    return st.tabs(labels, key=key, on_change="rerun")
+
+
+# ── Tables ────────────────────────────────────────────────────────
+_KINDS = {
+    "money":  lambda v: inr(v),
+    "gain":   lambda v: inr(v, signed=True),
+    "price":  lambda v: inr(v, decimals=2),
+    "change": lambda v: pct(v),
+    "pct":    lambda v: pct(v, signed=False),
+    "x":      lambda v: f"{v:.1f}",
+    "int":    lambda v: f"{v:.0f}",
+    "qty":    lambda v: f"{v:,.6g}" if v < 1e6 else f"{v:,.0f}",
+}
+
+
+def table(data, kinds, key=None, max_rows=16):
+    """Sortable, searchable grid. kinds: {column: kind}; columns without a kind are text.
+    Personal amounts are removed from the data itself when values are hidden."""
+    df = pd.DataFrame(data)
+    secret = [c for c, k in kinds.items() if k in ("money", "gain") and c in df] if hidden() else []
+    for c in df:
+        if c in secret:
+            df[c] = MASK
+        elif c in kinds and kinds[c] in _KINDS:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    fmt = {c: (lambda v, f=_KINDS[k]: "—" if pd.isna(v) else f(v)) for c, k in kinds.items() if k in _KINDS and c in df and c not in secret}
+    ink = {"up": f"color:{UP}", "down": f"color:{DOWN}", "warn": f"color:{WARN}"}
+    s = df.style.format(fmt)
+    if len(df.columns):
+        s = s.map(lambda v: f"color:{TEXT}", subset=[df.columns[0]])
+    for c, k in kinds.items():
+        if c not in df or c in secret:
+            continue
+        if k in ("gain", "change"):
+            s = s.map(lambda v: ink.get(tone(v), ""), subset=[c])
+        elif k == "signal":
+            s = s.map(lambda v: ink.get(SIGNAL_TONE.get(v), ""), subset=[c])
+    first = df.columns[0] if len(df.columns) else None
+    st.dataframe(s, hide_index=True, width="stretch", key=key, row_height=34,
+                 height=34 * min(max(len(df), 1), max_rows) + 36, placeholder="—",
+                 column_config={first: st.column_config.Column(pinned=True, width="medium")} if first else None)
+
+
+# ── Charts ────────────────────────────────────────────────────────
+def plot(fig, height=320, key=None, legend=True, right=12):
+    fig.update_layout(
+        height=height, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", colorway=SERIES,
+        font=dict(family="IBM Plex Sans, sans-serif", size=12, color=SOFT), title=None, bargap=.35,
+        margin=dict(l=8, r=right, t=30 if legend else 8, b=28), showlegend=legend, hovermode="x unified",
+        hoverlabel=dict(bgcolor=RAISED, bordercolor=LINE, font=dict(color=TEXT, size=12)),
+        legend=dict(orientation="h", y=1.02, yanchor="bottom", x=0, bgcolor="rgba(0,0,0,0)", font=dict(size=12)))
+    fig.update_xaxes(showgrid=False, zeroline=False, linecolor=LINE, tickfont=dict(color=MUTED), title=None)
+    fig.update_yaxes(gridcolor="rgba(136,148,162,.13)", zeroline=False, tickfont=dict(color=MUTED), automargin=True)
+    st.plotly_chart(fig, width="stretch", theme=None, key=key, config={"displayModeBar": False})
+
+
+# ── Import formats ────────────────────────────────────────────────
+@st.cache_data(show_spinner=False)
+def _format_file(kind):
+    from equitex.core import format_workbook
+    return format_workbook(kind)
+
+
+def format_downloads(kinds, key, note="Not sure how the file should look? Download the format."):
+    """One clearly named download per supported file, each with where to get the real one."""
+    from equitex.core import IMPORT_FORMATS
+    st.caption(note)
+    for col, kind in zip(st.columns(max(3, len(kinds))), kinds):
+        f = IMPORT_FORMATS[kind]
+        col.download_button(f"{f['label']} format", data=_format_file(kind), file_name=f["file"], key=f"fmt_{key}_{kind}",
+                            icon=":material/download:", width="stretch", help=f["where"], on_click="ignore",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

@@ -351,34 +351,22 @@ def render_login_gate():
         _write_cookies({_COOKIE_RT: "", _COOKIE_PN: ""}, clear=True)
         st.session_state.pop("_cookie_rt", None)
 
-    st.markdown("""
-    <style>
-    .eq-login-brand{text-align:center;padding:48px 0 22px;}
-    .eq-login-mark{display:inline-flex;align-items:center;justify-content:center;width:52px;height:52px;
-        border-radius:14px;background:var(--bg-card);border:1px solid var(--border);font-size:26px;
-        box-shadow:0 1px 2px rgba(25,38,35,.06);margin-bottom:14px;}
-    .eq-login-title{font-family:var(--font-serif,'Fraunces',serif);font-size:30px;font-weight:600;
-        color:var(--text-primary);letter-spacing:.5px;}
-    .eq-login-sub{font-size:13px;color:var(--text-muted);margin-top:6px;}
-    .eq-login-note{font-size:11px;color:var(--text-muted);text-align:center;margin-top:14px;line-height:1.6;}
-    </style>
-    <div class="eq-login-brand">
-        <div class="eq-login-mark">📘</div>
-        <div class="eq-login-title">EQUITEX PRO</div>
-        <div class="eq-login-sub">Sign in with a profile name and password — no email needed</div>
-    </div>""", unsafe_allow_html=True)
+    import equitex_ui as ui
+    st.markdown(f'''<div style="text-align:center;padding:7vh 0 14px"><div>{ui.LOGO}</div>
+        <div style="font-size:24px;font-weight:600;color:var(--text-primary);margin-top:12px">Equitex Pro</div>
+        <div style="font-size:14px;color:var(--text-muted);margin-top:4px">Your family's stocks, funds, wealth and budget in one place</div></div>''', unsafe_allow_html=True)
 
-    col1, col2, col3 = st.columns([1, 2, 1])
+    col1, col2, col3 = st.columns([1, 1.1, 1])
     with col2:
-        tab1, tab2 = st.tabs(["🔑 Login", "✨ Create Profile"])
+        tab1, tab2 = st.tabs(["Log in", "Create profile"])
 
         with tab1:
             with st.form("login_form", clear_on_submit=False):
-                name = st.text_input("Profile Name", key="login_name")
+                name = st.text_input("Profile name", key="login_name")
                 pw = st.text_input("Password", type="password", key="login_pw")
                 keep = st.checkbox("Keep me signed in on this device", value=True, key="login_keep",
                                    help="Turn this off on a shared computer.")
-                submitted = st.form_submit_button("Login", type="primary", width='stretch')
+                submitted = st.form_submit_button("Log in", type="primary", width='stretch')
             if submitted:
                 ok, msg = sign_in(name, pw, keep)
                 if ok:
@@ -388,15 +376,13 @@ def render_login_gate():
 
         with tab2:
             with st.form("signup_form", clear_on_submit=False):
-                name2 = st.text_input("Choose a Profile Name", key="signup_name")
+                name2 = st.text_input("Choose a Profile name", key="signup_name")
                 pw2 = st.text_input(f"Choose a Password (min {_MIN_PASSWORD_LEN} characters)",
                                     type="password", key="signup_pw")
                 keep2 = st.checkbox("Keep me signed in on this device", value=True, key="signup_keep",
                                     help="Turn this off on a shared computer.")
-                submitted2 = st.form_submit_button("Create Profile", type="primary", width='stretch')
-            st.markdown('<div class="eq-login-note">⚠️ There is <b>no password recovery</b> because no email is stored. '
-                        'Keep your password safe and download a backup from the Dashboard now and then.</div>',
-                        unsafe_allow_html=True)
+                submitted2 = st.form_submit_button("Create profile", type="primary", width='stretch')
+            st.caption("There is no password recovery, because no email address is stored. Keep your password safe and download a backup now and then.")
             if submitted2:
                 ok, msg = sign_up(name2, pw2, keep2)
                 if ok:

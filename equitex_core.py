@@ -286,3 +286,38 @@ def clean_mf_store(v):
             s["accounts"][aid] = {**acc, "name": str(acc.get("name") or aid),
                                   "funds": funds(acc.get("funds"), f"account {aid} funds")}
     return s, problems
+
+
+# ── Money display (Indian grouping) ───────────────────────────────
+def inr(v, signed=False, decimals=0):
+    """1234567 → ₹12,34,567"""
+    v = round(num(v), decimals)
+    sign = "−" if v < 0 else ("+" if signed and v > 0 else "")
+    whole, _, frac = f"{abs(v):.{decimals}f}".partition(".")
+    head, tail = whole[:-3], whole[-3:]
+    while head:
+        head, tail = head[:-2], head[-2:] + "," + tail
+    return f"{sign}₹{tail}" + (f".{frac}" if frac else "")
+
+
+def inr_short(v, signed=False):
+    """Compact: ₹6.02 L, ₹1.35 Cr; exact below one lakh."""
+    v = num(v)
+    sign = "−" if v < 0 else ("+" if signed and v > 0 else "")
+    a = abs(v)
+    if a >= 1e7:
+        return f"{sign}₹{a / 1e7:,.2f} Cr"
+    if a >= 1e5:
+        return f"{sign}₹{a / 1e5:.2f} L"
+    return inr(v, signed)
+
+
+ASSET_GROUPS = ("Stocks", "Mutual funds", "Retirement", "Gold", "Property", "Cash & other")
+
+
+def asset_group(asset_type):
+    t = str(asset_type).lower()
+    for words, g in ((("stock",), 0), (("mutual",), 1), (("epf", "ppf", "nps"), 2), (("gold",), 3), (("real",), 4)):
+        if any(w in t for w in words):
+            return ASSET_GROUPS[g]
+    return ASSET_GROUPS[5]

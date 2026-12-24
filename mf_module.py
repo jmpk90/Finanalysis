@@ -20,6 +20,8 @@ import logging
 from equitex_core import (clean_mf_store, fund_value, fund_words, fund_xirr,
                           month_year_to_iso, num, plan_of, to_date)
 
+import equitex_ui as ui
+
 _log = logging.getLogger("equitex.mf")
 
 
@@ -207,20 +209,8 @@ def nav_period_ret(history, days):
     past = max(older)[1]
     return (latest - past) / past * 100
 
-def _values_hidden():
-    return st.session_state.get("values_hidden", True)
-
 def fmt(n):
-    if n is None: return "—"
-    if _values_hidden(): return "••••••"
-    n = float(n)
-    sign, n = ("−" if n < 0 else ""), abs(n)
-    if n >= 1e7:  return f"{sign}Rs {n/1e7:.2f} Cr"
-    if n >= 1e5:  return f"{sign}Rs {n/1e5:.2f} L"
-    if n >= 1e3:  return f"{sign}Rs {n/1e3:.1f}K"
-    return f"{sign}Rs {n:,.0f}"
-
-def fmt_inr(n): return fmt(n)
+    return ui.short(n)
 
 def mask_pan(pan):
     """Show only the last 4 characters of a PAN — the rest is masked
@@ -230,9 +220,6 @@ def mask_pan(pan):
     if len(pan) < 5:
         return pan if pan else "N/A"
     return "•" * (len(pan) - 4) + pan[-4:]
-
-def color_ret(v):
-    return "#3ecf8e" if v >= 0 else "#e05252"
 
 # ══════════════════════════════════════════════════════════════
 # CAS PARSING
@@ -477,7 +464,7 @@ def parse_mf_excel(file_bytes: bytes) -> dict:
         return {"ok":True,"source":"excel_template","file_type":"EXCEL",
             "investor":{"name":fa.get("name",""),"pan":fa.get("pan",""),"email":"","mobile":""},
             "statement_period":{"from":"","to":""},"folios":folios,
-            "errors":[f"ℹ️ {len(folios)} account(s), {tf} fund(s) parsed from Excel"]}
+            "errors":[]}
 
     except Exception:
         _log.error("Excel parse failed", exc_info=True)
@@ -544,7 +531,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
                 try: os.unlink(tmp_path)
                 except Exception: pass
         if raw_text and raw_text.strip():
-            errors.append("ℹ️ Parsed via pdfminer")
+            _log.info("Parsed via pdfminer")
     except ImportError:
         pass
     except Exception as e:
@@ -563,7 +550,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
                 if t: pages.append(t)
             raw_text = "\n".join(pages)
             if raw_text and raw_text.strip():
-                errors.append("ℹ️ Parsed via pypdf")
+                _log.info("Parsed via pypdf")
         except ImportError:
             pass
         except Exception as e:
@@ -580,7 +567,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
                     tmp_path = tmp.name
                 raw_text = _try_pdfplumber(tmp_path)
                 if raw_text and raw_text.strip():
-                    errors.append("ℹ️ Parsed via pdfplumber")
+                    _log.info("Parsed via pdfplumber")
             finally:
                 if tmp_path:
                     try: os.unlink(tmp_path)
@@ -601,7 +588,7 @@ def parse_cas_pdf(file_bytes: bytes, password: str = "") -> dict:
             doc.close()
             raw_text = "\n".join(pages)
             if raw_text and raw_text.strip():
-                errors.append("ℹ️ Parsed via pymupdf")
+                _log.info("Parsed via pymupdf")
         except ImportError:
             pass
         except Exception as e:
@@ -961,320 +948,107 @@ def sync_to_finance(store: dict):
         _log.warning("MF → Finance sync skipped", exc_info=True)
 
 
-# ══════════════════════════════════════════════════════════════
-# CSS
-# ══════════════════════════════════════════════════════════════
-_CSS = """<style>
-.mf-card{background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:16px 20px;margin-bottom:10px;}
-.mf-hdr{font-family:'DM Mono',monospace;font-size:9px;letter-spacing:1.5px;color:var(--text-muted);text-transform:uppercase;margin-bottom:8px;}
-.mf-row{background:var(--bg-secondary);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:6px;}
-.mf-tag{display:inline-block;font-size:9px;padding:2px 8px;border-radius:10px;font-family:'DM Mono',monospace;font-weight:600;}
-.mf-acc-badge{background:var(--bg-card);border:1px solid var(--accent-blue);border-radius:6px;padding:3px 8px;font-size:10px;color:var(--accent-blue);font-family:'DM Mono',monospace;}
-</style>"""
+def _funds_overview(store, accounts, funds):
+    inv, cur = sum(num(f.get("invested")) for f in funds), sum(fund_value(f) for f in funds)
+    returns = [(f, fund_xirr(f)[0]) for f in funds]
+    ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
+             ("Gain", ui.money(cur - inv, True), ui.pct(abs_ret(inv, cur)), ui.tone(cur - inv)),
+             ("Monthly SIP", ui.money(sum(num(f.get("sip")) for f in funds)), "", "")])
+    multi = len({f["_account_id"] for f in funds}) > 1
+    rows = []
+    for f, x in returns:
+        v, i = fund_value(f), num(f.get("invested"))
+        row = {"Fund": f.get("name", "")}
+        if multi: row["Account"] = f["_account_name"]
+        row.update({"Category": f.get("category") or "Other", "Units": num(f.get("units")), "NAV": num(f.get("latest_nav")) or None, "NAV date": f.get("nav_date", ""),
+                    "Invested": i, "Value": v, "Weight": v / (cur or 1) * 100, "Gain": v - i, "Gain %": abs_ret(i, v) if i else None, "XIRR": x, "SIP": num(f.get("sip")) or None})
+        rows.append(row)
+    ui.table(sorted(rows, key=lambda r: -r["Value"]), {"Units": "qty", "NAV": "price", "Invested": "money", "Value": "money", "Weight": "pct",
+             "Gain": "gain", "Gain %": "change", "XIRR": "change", "SIP": "money"}, key="fund_table")
+    if any(x is None for _, x in returns):
+        st.caption("XIRR needs a start date. Add one under Edit a fund.")
 
-def metric_card(label, value, color="var(--text-primary)", sub=""):
-    sub_html = f'<div style="font-size:10px;color:var(--text-muted);">{sub}</div>' if sub else ""
-    return (f'<div class="mf-card" style="text-align:center;padding:12px;">'
-            f'<div class="mf-hdr">{label}</div>'
-            f'<div style="font-size:16px;font-weight:700;color:{color};">{value}</div>'
-            f'{sub_html}</div>')
+    with st.expander("Edit a fund: SIP, start date, category, amounts"):
+        k = st.selectbox("Fund", range(len(funds)), key="ef_sel", format_func=lambda i: funds[i].get("name", "")
+                         + (f" · {funds[i]['folio']}" if funds[i].get("folio") else "") + (f" · {funds[i]['_account_name']}" if multi else ""))
+        f = funds[k]; acc_id, idx = f["_account_id"], f["_idx"]; key = f"ef_{acc_id}_{idx}_"
+        a, b, c = st.columns(3)
+        name  = a.text_input("Name", value=f.get("name", ""), key=key + "name")
+        sip   = b.number_input("Monthly SIP (₹)", value=num(f.get("sip")), min_value=0.0, step=500.0, key=key + "sip")
+        since = c.text_input("Invested since (MM/YYYY)", value=f.get("since", ""), key=key + "since")
+        a, b, c = st.columns(3)
+        cat   = a.selectbox("Category", MF_CATEGORIES, index=MF_CATEGORIES.index(f["category"]) if f.get("category") in MF_CATEGORIES else len(MF_CATEGORIES) - 1, key=key + "cat")
+        e_inv = b.number_input("Invested (₹)", value=num(f.get("invested")), min_value=0.0, step=100.0, key=key + "inv")
+        units = c.number_input("Units", value=num(f.get("units")), min_value=0.0, step=0.001, format="%.3f", key=key + "units")
+        s1, s2, _ = st.columns([1, 1, 4])
+        target = fund_list(store, acc_id)
+        if s1.button("Save", key=key + "save", type="primary", width="stretch"):
+            iso = month_year_to_iso(since)
+            if since.strip() and not iso:
+                st.error("Write the start date as MM/YYYY, for example 04/2021."); return
+            upd = {"name": name.strip() or f["name"], "sip": sip, "since": since, "since_date": iso, "category": cat, "invested": e_inv, "units": units}
+            if units != num(f.get("units")) or e_inv != num(f.get("invested")):
+                upd["flows"] = []              # statement transactions no longer match
+            if units != num(f.get("units")) and num(f.get("latest_nav")):
+                upd["current_value"] = round(units * num(f["latest_nav"]), 2)
+            target[idx].update(upd)
+            save_store(store); sync_to_finance(store); st.rerun()
+        if s2.button("Remove", key=key + "del", width="stretch"):
+            target.pop(idx)
+            save_store(store); sync_to_finance(store); st.rerun()
 
-def fund_row_html(f, show_account=False):
-    inv  = f.get("invested", 0)
-    cur  = f.get("current_value", inv)
-    gain = cur - inv
-    ar   = abs_ret(inv, cur)
-    gc   = color_ret(ar)
-    nav_s  = f"NAV Rs{f['latest_nav']:.4f}" if f.get("latest_nav") else ""
-    date_s = f.get("nav_date", "")
-    units_s= f"{f['units']:.3f} units" if f.get("units") else ""
-    linked = "🔗" if f.get("scheme_code") else "📝"
-    acc_badge = ""
-    if show_account and f.get("_account_name"):
-        acc_badge = (f'<span class="mf-acc-badge" style="margin-left:8px;">'
-                     f'{esc(f.get("_relation",""))} · {esc(f["_account_name"])}</span>')
-    return (
-        f'<div class="mf-row">'
-        f'<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:5px;">'
-        f'<div><span style="font-size:12px;font-weight:700;color:var(--text-primary);">'
-        f'{linked} {esc(str(f.get("name",""))[:52])}</span>{acc_badge}</div>'
-        f'<div style="text-align:right;">'
-        f'<div style="font-size:13px;font-weight:700;color:{gc};">{ar:+.2f}%</div>'
-        f'<div style="font-size:10px;color:var(--text-muted);">{fmt(gain)}</div></div></div>'
-        f'<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:11px;">'
-        f'<span style="color:var(--text-muted);">Inv: <b style="color:var(--text-primary);">{fmt(inv)}</b></span>'
-        f'<span style="color:var(--text-muted);">Cur: <b style="color:var(--accent-green);">{fmt(cur)}</b></span>'
-        f'{"<span style=\"color:var(--text-muted)\">" + units_s + "</span>" if units_s else ""}'
-        f'{"<span style=\"font-size:10px;color:var(--text-muted)\">" + nav_s + " " + date_s + "</span>" if nav_s else ""}'
-        f'</div></div>'
-    )
+    left, right = st.columns(2)
+    def split(key):
+        out = {}
+        for f in funds: out[key(f)] = out.get(key(f), 0) + fund_value(f)
+        return [(n, v, f"{fmt(v)} · {v / (cur or 1) * 100:.0f}%") for n, v in sorted(out.items(), key=lambda x: -x[1])]
+    with left:
+        ui.section("By category"); ui.bars(split(lambda f: f.get("category") or "Other"), scale=cur)
+    with right:
+        ui.section("By account"); ui.bars(split(lambda f: f["_account_name"]), scale=cur)
 
-
-# ══════════════════════════════════════════════════════════════
-# MAIN PAGE
-# ══════════════════════════════════════════════════════════════
 
 def page_mf_portfolio():
-    st.markdown(_CSS, unsafe_allow_html=True)
-    st.markdown("""<div style="padding:8px 0 14px;">
-      <div style="font-family:'Fraunces',serif;font-size:28px;font-weight:600;color:var(--text-primary);">
-        💼 MF Portfolio Tracker</div>
-      <div style="font-family:'DM Mono',monospace;font-size:10px;color:var(--text-muted);margin-top:2px;">
-        MULTI-ACCOUNT · LIVE NAV · CDSL/NSDL CAS IMPORT · FAMILY PORTFOLIO</div>
-    </div>""", unsafe_allow_html=True)
-
     store    = get_store()
     accounts = get_accounts(store)
     funds    = all_funds(store)
 
-    t1, t2, t3, t4, t5 = st.tabs(
-        ["📊 Overview", "👥 Accounts", "📂 Import CAS", "➕ Add Fund", "🔬 Analyze"]
-    )
+    head, btn = st.columns([5, 1.2], vertical_alignment="center")
+    with head:
+        ui.page_header("Mutual funds", f"{len(funds)} funds · {len(accounts)} accounts · NAVs refreshed {store.get('last_refresh', 'never')}")
+    with btn:
+        if st.button("Refresh NAVs", icon=":material/refresh:", key="ov_refresh", width="stretch", disabled=not funds):
+            with st.spinner("Fetching NAVs…"):
+                n = refresh_navs(store.get("funds", [])) + sum(refresh_navs(a.get("funds", [])) for a in accounts.values())
+            from equitex_store import notify
+            if n:
+                store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
+                if save_store(store):
+                    sync_to_finance(store)
+                    notify(f"Updated {n} of {len(funds)} fund(s).", "success")
+            if n < len(funds):
+                notify(f"{len(funds) - n} fund(s) couldn't be matched to a live NAV and keep their last known value.", "info")
+            st.rerun()
 
-    # ═════════════════════════════ OVERVIEW ═══════════════════
-    with t1:
+    t1, t2, t3, t4, t5 = ui.tabs(["Funds", "Analyze a fund", "Import statement", "Add fund", "Accounts"], "mf_tabs")
+
+    if t1.open:
         if not funds:
-            st.markdown("""<div class="mf-card" style="text-align:center;padding:40px;">
-              <div style="font-size:36px;margin-bottom:12px;">📭</div>
-              <div style="font-size:15px;font-weight:600;color:var(--text-primary);">No funds yet</div>
-              <div style="font-size:12px;color:var(--text-muted);margin-top:6px;">
-                Import your CDSL monthly CAS PDF in <b>Import CAS</b>, or add funds in <b>Add Fund</b>.
-              </div></div>""", unsafe_allow_html=True)
+            ui.empty("No funds yet", "Import your CAS statement, or add a fund by name.")
         else:
-            rh1, rh2 = st.columns([4, 1])
-            with rh1:
-                st.markdown(
-                    f'<div style="font-size:11px;color:var(--text-muted);padding-top:6px;">'
-                    f'Last refreshed: <b>{store.get("last_refresh","never")}</b> · '
-                    f'<b>{len(funds)}</b> funds · <b>{len(accounts)}</b> account(s)</div>',
-                    unsafe_allow_html=True)
-            with rh2:
-                if st.button("🔄 Refresh NAVs", key="ov_refresh", width='stretch'):
-                    with st.spinner("Fetching live NAVs…"):
-                        n = refresh_navs(store.get("funds", [])) + sum(
-                            refresh_navs(acc.get("funds", [])) for acc in accounts.values())
-                    from equitex_store import notify
-                    if n:
-                        store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
-                        if save_store(store):
-                            sync_to_finance(store)
-                            notify(f"Updated {n} of {len(funds)} fund(s).", "success")
-                    if n < len(funds):
-                        notify(f"{len(funds) - n} fund(s) couldn't be matched to a live NAV and keep their last known value.", "info")
-                    st.rerun()
-
-            total_inv  = sum(f.get("invested", 0) for f in funds)
-            total_cur  = sum(fund_value(f) for f in funds)
-            total_gain = total_cur - total_inv
-            total_sip  = sum(f.get("sip", 0) for f in funds)
-            ar_all     = abs_ret(total_inv, total_cur)
-            gc_all     = color_ret(ar_all)
-
-            c1, c2, c3, c4, c5 = st.columns(5)
-            for col, lbl, val, clr in [
-                (c1, "INVESTED",    fmt(total_inv),   "var(--accent-blue)"),
-                (c2, "CURRENT",     fmt(total_cur),   "var(--accent-green)"),
-                (c3, "GAIN / LOSS", fmt(total_gain),  gc_all),
-                (c4, "RETURNS",     f"{ar_all:+.2f}%", gc_all),
-                (c5, "MONTHLY SIP", fmt(total_sip),   "var(--accent-gold)"),
-            ]:
-                with col:
-                    st.markdown(metric_card(lbl, val, clr), unsafe_allow_html=True)
-
-            st.markdown("<br>", unsafe_allow_html=True)
-            fl, fc = st.columns([3, 2])
-            multi = len(accounts) > 1
-
-            with fl:
-                if multi:
-                    st.markdown('<div class="mf-hdr">ALL ACCOUNTS — COMBINED</div>',
-                                unsafe_allow_html=True)
-                for fi, f in enumerate(funds):
-                    acc_id    = f.get("_account_id", "manual")
-                    fund_name = f.get("name", "")
-                    ekey      = f"edit_{acc_id}_{fi}"
-
-                    # ── Fund row + buttons ──────────────────────────
-                    c_row, c_edit, c_del = st.columns([8, 1, 1])
-                    with c_row:
-                        st.markdown(fund_row_html(f, show_account=multi), unsafe_allow_html=True)
-                    with c_edit:
-                        if st.button("✏️", key=f"btn_{ekey}", help="Edit fund"):
-                            cur = st.session_state.get(f"show_{ekey}", False)
-                            st.session_state[f"show_{ekey}"] = not cur
-                    with c_del:
-                        if st.button("✗", key=f"del_{acc_id}_{fi}_{fund_name[:10]}", help="Delete"):
-                            fund_list(store, acc_id).pop(f["_idx"])
-                            save_store(store)
-                            sync_to_finance(store)
-                            st.rerun()
-
-                    # ── Inline edit form ────────────────────────────
-                    if st.session_state.get(f"show_{ekey}", False):
-                        with st.container():
-                            st.markdown(
-                                f'<div style="background:var(--bg-secondary);border:1px solid var(--accent-blue);'
-                                f'border-radius:8px;padding:14px 16px;margin:-4px 0 10px 0;">'
-                                f'<b style="font-size:12px;">Edit — {esc(fund_name[:55])}</b></div>',
-                                unsafe_allow_html=True
-                            )
-                            ea, eb, ec = st.columns(3)
-                            with ea:
-                                e_name  = st.text_input("Fund Name",     value=f.get("name",""),           key=f"{ekey}_name")
-                                e_inv   = st.number_input("Invested (Rs)", value=float(f.get("invested",0)), min_value=0.0, step=100.0, key=f"{ekey}_inv")
-                                e_cur   = st.number_input("Current Value (Rs)", value=float(f.get("current_value",0)), min_value=0.0, step=100.0, key=f"{ekey}_cur")
-                            with eb:
-                                e_units = st.number_input("Units",        value=float(f.get("units",0)),    min_value=0.0, step=0.001, format="%.3f", key=f"{ekey}_units")
-                                e_nav   = st.number_input("Latest NAV (Rs)", value=float(f.get("latest_nav",0)), min_value=0.0, step=0.01, key=f"{ekey}_nav")
-                                e_avg   = st.number_input("Avg Buy NAV (Rs)", value=float(f.get("avg_nav",0)), min_value=0.0, step=0.01, key=f"{ekey}_avg")
-                            with ec:
-                                e_sip   = st.number_input("Monthly SIP (Rs)", value=float(f.get("sip",0)), min_value=0.0, step=100.0, key=f"{ekey}_sip")
-                                e_since = st.text_input("Invested Since (MM/YYYY)", value=f.get("since",""),          key=f"{ekey}_since")
-                                e_cat   = st.selectbox("Category", MF_CATEGORIES,
-                                            index=MF_CATEGORIES.index(f.get("category","Other")) if f.get("category","Other") in MF_CATEGORIES else len(MF_CATEGORIES)-1,
-                                            key=f"{ekey}_cat")
-
-                            # Auto-calc current value if NAV+units filled and cur=0
-                            if e_nav > 0 and e_units > 0 and e_cur == 0:
-                                e_cur = round(e_nav * e_units, 2)
-
-                            sv1, sv2, _ = st.columns([1, 1, 4])
-                            with sv1:
-                                if st.button("💾 Save", key=f"{ekey}_save", type="primary"):
-                                    updated = {
-                                        "name":          e_name.strip() or fund_name,
-                                        "invested":      e_inv,
-                                        "current_value": e_cur if e_cur > 0 else round(e_nav * e_units, 2),
-                                        "units":         e_units,
-                                        "latest_nav":    e_nav,
-                                        "avg_nav":       e_avg,
-                                        "sip":           e_sip,
-                                        "since":         e_since,
-                                        "since_date":    month_year_to_iso(e_since),
-                                        "category":      e_cat,
-                                    }
-                                    if e_units != num(f.get("units")) or e_inv != num(f.get("invested")):
-                                        updated["flows"] = []      # statement transactions no longer match
-                                    fund_list(store, acc_id)[f["_idx"]].update(updated)
-                                    save_store(store)
-                                    sync_to_finance(store)
-                                    st.session_state[f"show_{ekey}"] = False
-                                    st.rerun()
-                            with sv2:
-                                if st.button("✕ Cancel", key=f"{ekey}_cancel"):
-                                    st.session_state[f"show_{ekey}"] = False
-                                    st.rerun()
-
-            with fc:
-                _donut(funds)
-
-            # ── SIP Manager ──────────────────────────────────────
-            st.markdown("<br>", unsafe_allow_html=True)
-            st.markdown('<div class="mf-hdr">MONTHLY SIP MANAGER — SET YOUR SIP PER FUND</div>',
-                        unsafe_allow_html=True)
-            sip_funds_exist = any(f.get("sip",0) > 0 for f in funds)
-            if not sip_funds_exist:
-                st.caption("💡 Set your monthly SIP amount per fund below — these will reflect in Finance Advisor budget.")
-
-            sip_cols = st.columns(2)
-            for si, f in enumerate(funds):
-                acc_id    = f.get("_account_id","manual")
-                fund_name = f.get("name","")
-                cur_sip   = float(f.get("sip", 0))
-                with sip_cols[si % 2]:
-                    sc1, sc2, sc3 = st.columns([4, 2, 1])
-                    with sc1:
-                        st.markdown(
-                            f'<div style="font-size:11px;font-weight:600;color:var(--text-primary);'
-                            f'padding-top:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;">'
-                            f'{esc(fund_name[:38])}</div>',
-                            unsafe_allow_html=True
-                        )
-                    with sc2:
-                        new_sip = st.number_input(
-                            "SIP ₹/mo", value=cur_sip, min_value=0.0, step=500.0,
-                            key=f"sip_quick_{acc_id}_{si}", label_visibility="collapsed"
-                        )
-                    with sc3:
-                        if st.button("✓", key=f"sip_save_{acc_id}_{si}", help="Save SIP"):
-                            fund_list(store, acc_id)[f["_idx"]]["sip"] = new_sip
-                            save_store(store)
-                            sync_to_finance(store)
-                            st.rerun()
-
-            # Show total
-            total_sip_now = sum(f.get("sip",0) for f in all_funds(store))
-            if total_sip_now > 0:
-                st.markdown(
-                    f'<div style="background:var(--bg-secondary);border:1px solid var(--accent-gold);'
-                    f'border-radius:8px;padding:10px 16px;margin-top:8px;display:flex;justify-content:space-between;">'
-                    f'<span style="font-size:12px;color:var(--text-muted);">TOTAL MONTHLY SIP</span>'
-                    f'<span style="font-size:16px;font-weight:700;color:var(--accent-gold);">{fmt(total_sip_now)}</span>'
-                    f'</div>',
-                    unsafe_allow_html=True
-                )
-                st.caption("✅ This total is synced to Finance Advisor → Budget → Committed Outflows")
-
-            # Per-account breakdown
-            if multi:
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.markdown('<div class="mf-hdr">PER-ACCOUNT BREAKDOWN</div>', unsafe_allow_html=True)
-                acc_cols = st.columns(min(len(accounts), 3))
-                for i, (acc_id, acc) in enumerate(accounts.items()):
-                    af  = acc.get("funds", [])
-                    ai  = sum(f.get("invested", 0) for f in af)
-                    ac2 = sum(f.get("current_value", 0) for f in af)
-                    ag  = ac2 - ai
-                    ar2 = abs_ret(ai, ac2)
-                    gc2 = color_ret(ar2)
-                    with acc_cols[i % 3]:
-                        st.markdown(f"""<div class="mf-card">
-                          <div class="mf-hdr">{esc(acc.get("relation",""))}</div>
-                          <div style="font-size:14px;font-weight:700;color:var(--text-primary);">{esc(acc.get("name",""))}</div>
-                          <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">
-                            PAN: {mask_pan(acc.get("pan"))} · {len(af)} funds</div>
-                          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">
-                            <div><div class="mf-hdr">INVESTED</div>
-                              <div style="font-size:13px;font-weight:600;color:var(--accent-blue);">{fmt(ai)}</div></div>
-                            <div><div class="mf-hdr">CURRENT</div>
-                              <div style="font-size:13px;font-weight:600;color:var(--accent-green);">{fmt(ac2)}</div></div>
-                            <div><div class="mf-hdr">GAIN</div>
-                              <div style="font-size:13px;font-weight:600;color:{gc2};">{fmt(ag)}</div></div>
-                            <div><div class="mf-hdr">RETURNS</div>
-                              <div style="font-size:13px;font-weight:600;color:{gc2};">{ar2:+.2f}%</div></div>
-                          </div></div>""", unsafe_allow_html=True)
+            _funds_overview(store, accounts, funds)
 
     # ═════════════════════════════ ACCOUNTS ═══════════════════
-    with t2:
-        st.markdown('<div class="mf-hdr" style="margin-bottom:12px;">FAMILY ACCOUNTS</div>',
-                    unsafe_allow_html=True)
-
+    if t5.open:
         if accounts:
             for acc_id, acc in list(accounts.items()):
-                af  = acc.get("funds", [])
-                ai  = sum(f.get("invested", 0) for f in af)
-                ac2 = sum(f.get("current_value", 0) for f in af)
-                ca1, ca2, ca3 = st.columns([4, 2, 1])
-                with ca1:
-                    src  = acc.get("source", "Manual")
-                    stmt = acc.get("statement_period", "")
-                    st.markdown(f"""<div class="mf-row">
-                      <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
-                        <span style="font-size:13px;font-weight:700;color:var(--text-primary);">
-                          {esc(acc.get("relation",""))} — {esc(acc.get("name",""))}</span>
-                        <span class="mf-tag" style="background:var(--bg-card);
-                          color:var(--accent-blue);border:1px solid var(--border);">{esc(src)}</span>
-                      </div>
-                      <div style="font-size:11px;color:var(--text-muted);">
-                        PAN: {mask_pan(acc.get("pan"))} · {len(af)} funds · Inv: {fmt(ai)} · Cur: {fmt(ac2)}
-                        {f" · Period: {esc(stmt)}" if stmt.strip(" to") else ""}
-                      </div></div>""", unsafe_allow_html=True)
-                with ca2:
-                    st.markdown(f'<div style="padding:8px 0;font-size:13px;font-weight:700;'
-                                f'color:var(--accent-green);">{fmt(ac2)}</div>',
-                                unsafe_allow_html=True)
-                with ca3:
-                    if st.button("🗑", key=f"del_acc_{acc_id}"):
+                af = acc.get("funds", [])
+                c1, c2 = st.columns([12, 1], vertical_alignment="center")
+                with c1:
+                    ui.rows([f'<b style="flex:1">{esc(acc.get("name", ""))}</b><span>{esc(acc.get("relation", ""))}</span><span>PAN {esc(mask_pan(acc.get("pan")))}</span>'
+                             f'<span>{len(af)} funds</span><b>{fmt(sum(fund_value(f) for f in af))}</b>'])
+                with c2:
+                    if st.button(":material/delete:", key=f"del_acc_{acc_id}", help="Delete account", type="tertiary"):
                         st.session_state[f"confirm_del_{acc_id}"] = True
                 if st.session_state.get(f"confirm_del_{acc_id}"):
                     st.warning(f"Delete **{acc.get('name','')}** and all {len(af)} funds?")
@@ -1293,9 +1067,7 @@ def page_mf_portfolio():
         else:
             st.info("No accounts yet. Import a CAS PDF to create one automatically.")
 
-        st.markdown("---")
-        st.markdown('<div class="mf-hdr" style="margin-bottom:10px;">ADD ACCOUNT MANUALLY</div>',
-                    unsafe_allow_html=True)
+        ui.section("Add an account")
         am1, am2, am3 = st.columns(3)
         with am1: acc_name_i = st.text_input("Name", key="acc_name_i", placeholder="Priya Kumar")
         with am2: acc_rel_i  = st.selectbox("Relation", ACCOUNT_RELATIONS, key="acc_rel_i")
@@ -1317,20 +1089,18 @@ def page_mf_portfolio():
 
 
     # ═════════════════════════════ IMPORT CAS ═════════════════
-    with t3:
+    if t3.open:
         # ── Show post-import confirmation (survives rerun) ──────
         if st.session_state.get("_import_ok"):
             msg = st.session_state.pop("_import_ok")
             st.success(msg)
 
         # ── Step 1: Upload & Parse ───────────────────────────────
-        st.markdown("### Step 1 — Upload your CAS statement")
-        st.markdown('<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">Your real CDSL/NSDL Consolidated Account Statement is a <b>PDF</b> — that\'s what you\'ll usually want. Excel is also supported if you\'ve exported your holdings that way instead.</div>', unsafe_allow_html=True)
-
-        cas_format = st.radio("Format", ["📄 PDF (CDSL/NSDL/CAMS/KFintech CAS)", "📊 Excel"],
+        st.caption("Use the consolidated account statement (CAS) that CDSL, NSDL, CAMS or KFintech emails you, or an Excel holdings export.")
+        cas_format = st.radio("Format", ["PDF (CDSL/NSDL/CAMS/KFintech CAS)", "Excel"],
                                horizontal=True, key="cas_format_choice", label_visibility="collapsed")
 
-        if cas_format.startswith("📄"):
+        if cas_format.startswith(""):
             cas_file = st.file_uploader(
                 "Upload CAS PDF", type=["pdf"], key="cas_pdf_up",
                 help="The monthly/annual CAS PDF emailed by CDSL (cdslindia.com) or NSDL — usually password-protected."
@@ -1341,8 +1111,8 @@ def page_mf_portfolio():
             )
             if cas_file:
                 file_bytes = cas_file.read()
-                st.info(f"📄 **{cas_file.name}** ready")
-                if st.button("📥 Parse PDF", key="parse_pdf_btn", type="primary"):
+                st.info(f"**{cas_file.name}** ready")
+                if st.button("Parse PDF", key="parse_pdf_btn", type="primary"):
                     with st.spinner("Reading CAS PDF — this can take a few seconds…"):
                         parsed = parse_cas_pdf(file_bytes, cas_password)
                     if not parsed.get("ok"):
@@ -1353,7 +1123,7 @@ def page_mf_portfolio():
                         st.session_state["_cas_is_excel"] = False
                         nf = len(parsed.get("folios", []))
                         ns = sum(len(x["schemes"]) for x in parsed.get("folios", []))
-                        st.success(f"✅ Parsed: {nf} folio(s), {ns} fund(s) found")
+                        st.success(f"Parsed: {nf} folio(s), {ns} fund(s) found")
         else:
             cas_file = st.file_uploader(
                 "Upload MF Portfolio Excel (.xlsx)",
@@ -1361,8 +1131,8 @@ def page_mf_portfolio():
             )
             if cas_file:
                 file_bytes = cas_file.read()
-                st.info(f"📊 **{cas_file.name}** ready")
-                if st.button("📥 Parse Excel", key="parse_btn", type="primary"):
+                st.info(f"**{cas_file.name}** ready")
+                if st.button("Parse Excel", key="parse_btn", type="primary"):
                     with st.spinner("Reading Excel..."):
                         parsed = parse_mf_excel_router(file_bytes)
                     if not parsed.get("ok"):
@@ -1372,7 +1142,7 @@ def page_mf_portfolio():
                         st.session_state["_cas_is_excel"] = True
                         nf = len(parsed.get("folios",[]))
                         ns = sum(len(x["schemes"]) for x in parsed.get("folios",[]))
-                        st.success(f"✅ Parsed: {nf} folio(s), {ns} fund(s) found")
+                        st.success(f"Parsed: {nf} folio(s), {ns} fund(s) found")
 
         # ── Step 2: Import ───────────────────────────────────────
         if st.session_state.get("_cas_parsed"):
@@ -1380,8 +1150,8 @@ def page_mf_portfolio():
             ns = sum(len(x["schemes"]) for x in pc.get("folios",[]))
             inv = pc.get("investor",{})
 
-            st.markdown(f"### Step 2 — Import {ns} Funds")
-            st.write(f"Investor: **{inv.get('name','')}** | Source: `{pc.get('source')}`")
+            ui.section(f"{ns} funds found")
+            if inv.get("name"): st.caption(f"Statement of {inv['name']}")
 
             # Preview funds
             with st.expander(f"Preview {ns} funds", expanded=False):
@@ -1407,7 +1177,7 @@ def page_mf_portfolio():
 
             col1, col2 = st.columns([1,4])
             with col1:
-                if st.button("🚀 Import Funds", key="do_import", type="primary", width='stretch'):
+                if st.button("Import Funds", key="do_import", type="primary", width='stretch'):
                     try:
                         with st.spinner("Importing..."):
                             new_funds = cas_to_funds(pc)
@@ -1460,14 +1230,14 @@ def page_mf_portfolio():
                             store["last_refresh"] = str(__import__("datetime").datetime.now().strftime("%d %b %Y %H:%M"))
                             if save_store(store):
                                 sync_to_finance(store)
-                                st.session_state["_import_ok"] = f"✅ {total_added} fund(s) added, {total_updated} updated."
+                                st.session_state["_import_ok"] = f"{total_added} fund(s) added, {total_updated} updated."
                             st.session_state.pop("_cas_parsed", None)
                             st.session_state.pop("_cas_is_excel", None)
                             st.rerun()
 
                     except Exception:
                         _log.error("MF import failed", exc_info=True)
-                        st.error("❌ Something went wrong while importing. Please check the file and try again.")
+                        st.error("Something went wrong while importing. Please check the file and try again.")
 
             with col2:
                 if st.button("✕ Discard", key="discard_cas"):
@@ -1475,14 +1245,8 @@ def page_mf_portfolio():
                     st.session_state.pop("_cas_is_excel", None)
                     st.rerun()
 
-        else:
-            st.markdown("*Upload and parse an Excel file above to get started.*")
 
-
-    with t4:
-        st.markdown('<div class="mf-hdr" style="margin-bottom:12px;">SEARCH FUND & ADD WITH LIVE NAV</div>',
-                    unsafe_allow_html=True)
-
+    if t4.open:
         if accounts:
             add_opts = {"No account (manual pool)": "manual"}
             for aid, acc in accounts.items():
@@ -1506,12 +1270,7 @@ def page_mf_portfolio():
                 sel_fund = opts[chosen]
                 nd = fetch_latest_nav(sel_fund["schemeCode"])
                 if nd:
-                    st.markdown(f"""<div style="background:var(--bg-card);
-                      border:1px solid var(--accent-green);border-radius:8px;
-                      padding:9px 14px;margin:6px 0;font-size:12px;">
-                      NAV: <b style="color:var(--accent-green);">Rs {nd['nav']:.4f}</b>
-                      as of {nd['date']}
-                    </div>""", unsafe_allow_html=True)
+                    st.caption(f"NAV ₹{nd['nav']:,.4f} on {nd['date']}")
             else:
                 st.warning("No matching funds found.")
 
@@ -1579,7 +1338,7 @@ def page_mf_portfolio():
                 st.rerun()
 
     # ═════════════════════════════ ANALYZE ════════════════════
-    with t5:
+    if t2.open:
         if not funds:
             st.info("Add funds first to see analysis.")
             return
@@ -1621,174 +1380,28 @@ def page_mf_portfolio():
         sip  = f.get("sip", 0)
         ar   = abs_ret(inv, cur)
         xi, xi_basis = fund_xirr(f)
-        gc   = color_ret(ar)
-
-        st.markdown(f"""<div class="mf-card">
-          <div style="font-size:15px;font-weight:700;color:var(--text-primary);margin-bottom:12px;">
-            {esc(f.get('name',''))}
-            {f'<span class="mf-tag" style="background:var(--bg-secondary);color:var(--accent-blue);border:1px solid var(--border);margin-left:10px;">{esc(f.get("category",""))}</span>' if f.get("category") else ''}
-          </div>
-          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;">
-            <div><div class="mf-hdr">INVESTED</div>
-              <div style="font-size:14px;font-weight:700;color:var(--accent-blue);">{fmt(inv)}</div></div>
-            <div><div class="mf-hdr">CURRENT</div>
-              <div style="font-size:14px;font-weight:700;color:var(--accent-green);">{fmt(cur)}</div></div>
-            <div><div class="mf-hdr">GAIN / LOSS</div>
-              <div style="font-size:14px;font-weight:700;color:{gc};">{fmt(cur-inv)}</div></div>
-            <div><div class="mf-hdr">ABS RETURN</div>
-              <div style="font-size:14px;font-weight:700;color:{gc};">{ar:+.2f}%</div></div>
-            <div><div class="mf-hdr">UNITS</div>
-              <div style="font-size:14px;font-weight:700;">{units:.3f}</div></div>
-            <div><div class="mf-hdr">LATEST NAV</div>
-              <div style="font-size:14px;font-weight:700;">Rs {f.get('latest_nav',0):.4f}</div></div>
-            <div><div class="mf-hdr">AVG COST NAV</div>
-              <div style="font-size:14px;font-weight:700;">Rs {f.get('avg_nav',0):.4f}</div></div>
-            <div><div class="mf-hdr">{"XIRR" if xi_basis == "transactions" else "EST. XIRR"}</div>
-              <div style="font-size:14px;font-weight:700;color:{color_ret(xi or 0)};">{f"{xi:+.2f}%" if xi is not None else "—"}</div></div>
-          </div></div>""", unsafe_allow_html=True)
-
-        if xi is None:
-            st.caption("Add an 'Invested Since' date to this fund (Overview → ✏️) to see its yearly return.")
-
+        ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
+                 ("Gain", ui.money(cur - inv, True), ui.pct(ar), ui.tone(cur - inv)),
+                 ("XIRR", ui.pct(xi) if xi is not None else "—", {"transactions": "From your transactions", "estimate": "Estimated from start date and SIP"}.get(xi_basis, "Add a start date to see this"), ui.tone(xi)),
+                 ("Latest NAV", f"₹{num(f.get('latest_nav')):,.2f}", f"Your average {num(f.get('avg_nav')):,.2f}" if num(f.get("avg_nav")) else "", "")])
         if history:
-            st.markdown('<div class="mf-hdr" style="margin:12px 0 6px;">PERIOD RETURNS</div>',
-                        unsafe_allow_html=True)
-            pcols = st.columns(5)
-            for col, (lbl, d) in zip(pcols, [("1W",7),("1M",30),("3M",90),("6M",180),("1Y",365)]):
-                ret = nav_period_ret(history, d)
-                with col:
-                    st.markdown(
-                        metric_card(lbl, f"{ret:+.2f}%" if ret is not None else "N/A",
-                                    color_ret(ret) if ret is not None else "var(--text-muted)"),
-                        unsafe_allow_html=True
-                    )
-
-            try:
-                import plotly.graph_objects as go
-                dates, navs = [], []
-                for h in reversed(history):
-                    try:
-                        dates.append(datetime.datetime.strptime(h["date"], "%d-%m-%Y"))
-                        navs.append(float(h["nav"]))
-                    except Exception:
-                        pass
-                if dates:
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=dates, y=navs, mode="lines",
-                        line=dict(color="#4a9eff", width=2),
-                        fill="tozeroy", fillcolor="rgba(74,158,255,0.07)"))
-                    if f.get("avg_nav"):
-                        fig.add_hline(y=f["avg_nav"], line_dash="dash", line_color="#c9a84c",
-                            annotation_text=f"Avg Cost Rs{f['avg_nav']:.2f}",
-                            annotation_position="bottom right")
-                    fig.update_layout(
-                        title=f"1-Year NAV — {f.get('name','')[:40]}",
-                        height=260, margin=dict(l=10,r=10,t=40,b=10),
-                        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                        font=dict(color="#4A5A56", size=11),
-                        xaxis=dict(gridcolor="rgba(100,120,150,0.15)"),
-                        yaxis=dict(gridcolor="rgba(100,120,150,0.15)", tickprefix="Rs"),
-                        showlegend=False,
-                    )
-                    st.plotly_chart(fig, width='stretch')
-            except Exception:
-                pass
-
+            ui.section("NAV over the past year")
+            ui.kpis([(lbl, ui.pct(r) if r is not None else "—", "", ui.tone(r)) for lbl, r in
+                     ((l, nav_period_ret(history, d)) for l, d in (("1 week", 7), ("1 month", 30), ("3 months", 91), ("6 months", 182), ("1 year", 365)))])
+            import plotly.graph_objects as go
+            pts = sorted((to_date(h["date"]), num(h["nav"])) for h in history if to_date(h["date"]) and num(h["nav"]) > 0)
+            fig = go.Figure(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines", name="NAV", line=dict(color=ui.SERIES[0], width=2), hovertemplate="₹%{y:,.2f}<extra></extra>"))
+            if num(f.get("avg_nav")):
+                fig.add_hline(y=num(f["avg_nav"]), line=dict(color=ui.MUTED, width=1, dash="dot"), annotation_text="Your average cost", annotation_font=dict(color=ui.SOFT, size=11))
+            ui.plot(fig, height=300, legend=False, key="nav_chart")
+        else:
+            st.caption("NAV history isn't available for this fund.")
         if sip > 0:
-            st.markdown('<div class="mf-hdr" style="margin:12px 0 6px;">SIP PROJECTION</div>',
-                        unsafe_allow_html=True)
-            annual = min(15.0, max(6.0, xi if xi is not None else 10.0)) / 100   # keep long projections realistic
-            mr     = annual / 12
-            sp2 = st.columns(5)
-            for col, yr in zip(sp2, [1,3,5,10,15]):
-                months = yr * 12
-                fv = sip * ((1+mr)**months - 1) / mr * (1+mr) if mr > 0 else sip * months
-                with col:
-                    st.markdown(metric_card(f"{yr}Y", fmt(fv), "var(--accent-green)",
-                                            sub=f"@{annual*100:.1f}%"),
-                                unsafe_allow_html=True)
-
-        _fund_signals(f, ar, xi, history, xi_basis)
-
-
-# ── Donut chart helper ────────────────────────────────────────
-def _donut(funds):
-    try:
-        import plotly.graph_objects as go
-        cats = {}
-        for f in funds:
-            c = f.get("category","Other") or "Other"
-            cats[c] = cats.get(c, 0) + f.get("current_value", f.get("invested", 0))
-        if not cats: return
-        labels = list(cats.keys())
-        values = list(cats.values())
-        total  = sum(values)
-        colors = ["#4a9eff","#3ecf8e","#c9a84c","#a78bfa","#e05252",
-                  "#2dd4bf","#f97316","#ec4899","#84cc16","#06b6d4"]
-        fig = go.Figure(go.Pie(
-            labels=labels, values=values, hole=0.55,
-            marker=dict(colors=colors[:len(labels)],
-                        line=dict(color="rgba(0,0,0,0.3)", width=1)),
-            textinfo="label+percent",
-            textfont=dict(size=10, color="#4A5A56"),
-        ))
-        fig.update_layout(
-            annotations=[dict(text=f"<b>{fmt(total)}</b>", x=0.5, y=0.5,
-                              font=dict(size=13, color="#e2e8f0"), showarrow=False)],
-            showlegend=False, height=260,
-            margin=dict(l=5,r=5,t=5,b=5),
-            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        )
-        st.plotly_chart(fig, width='stretch')
-    except Exception:
-        pass
-
-
-# ── Fund signals ──────────────────────────────────────────────
-def _fund_signals(f, ar, xi, history, xi_basis=None):
-    st.markdown('<div class="mf-hdr" style="margin:12px 0 6px;">QUICK ANALYSIS</div>',
-                unsafe_allow_html=True)
-    signals = []
-    if xi is None:
-        pass
-    elif xi >= 15:
-        signals.append(("✅","Strong returns",f"XIRR {xi:.1f}% — above equity benchmarks","green"))
-    elif xi >= 10:
-        signals.append(("🟡","Decent returns",f"XIRR {xi:.1f}% — in line with long-term equity average","gold"))
-    elif xi >= 0:
-        signals.append(("⚠️","Below-average",f"XIRR {xi:.1f}% — review if this matches your goals","red"))
-    else:
-        signals.append(("🔴","Negative returns",f"XIRR {xi:.1f}% — review whether this fund still fits your goals","red"))
-
-    if history:
-        r1 = nav_period_ret(history, 30)
-        r3 = nav_period_ret(history, 90)
-        if r1 is not None and r3 is not None:
-            if r1 > 0 and r3 > 0:
-                signals.append(("✅","Positive momentum",f"1M: {r1:+.2f}% · 3M: {r3:+.2f}%","green"))
-            elif r1 < 0 and r3 < 0:
-                signals.append(("⚠️","Short-term weakness",
-                                f"1M: {r1:+.2f}% · 3M: {r3:+.2f}% — could recover; check AMC news","gold"))
-
-    if f.get("sip", 0) > 0:
-        signals.append(("✅","Active SIP",f"{fmt(f['sip'])}/mo — rupee cost averaging in effect","green"))
-    else:
-        signals.append(("💡","No SIP linked","Consider starting a SIP for rupee cost averaging","blue"))
-
-    cm = {"green":"var(--accent-green)","gold":"var(--accent-gold)",
-          "red":"var(--accent-red)","blue":"var(--accent-blue)"}
-    rows = "".join(
-        f'<div style="display:flex;gap:12px;padding:9px 0;border-bottom:1px solid var(--border);">'
-        f'<div style="font-size:16px;line-height:1;">{icon}</div>'
-        f'<div><div style="font-size:12px;font-weight:600;color:{cm.get(c, "var(--text-primary)")}">'
-        f'{title}</div>'
-        f'<div style="font-size:11px;color:var(--text-secondary);margin-top:1px;">{detail}</div>'
-        f'</div></div>'
-        for icon, title, detail, c in signals
-    )
-    st.markdown(f'<div class="mf-card">{rows}</div>', unsafe_allow_html=True)
-    st.caption(("XIRR is calculated from the transactions in your statement. " if xi_basis == "transactions" else
-                "XIRR is estimated from the start date and SIP amount you entered. " if xi_basis else "") + "Past returns don't guarantee future performance.")
+            rate = min(15.0, max(6.0, xi if xi is not None else 10.0))     # keep long projections realistic
+            r = rate / 1200
+            ui.section("If you keep the SIP going", f"{fmt(sip)} a month at {rate:.1f}% a year, new contributions only")
+            ui.kpis([(f"{y} years", fmt(sip * ((1 + r) ** (y * 12) - 1) / r * (1 + r)), f"Paid in {fmt(sip * 12 * y)}", "") for y in (3, 5, 10, 15)])
+        st.caption("Past returns don't guarantee future performance.")
 
 
 # ── Backwards-compat exports for finance_advisor.py ──────────

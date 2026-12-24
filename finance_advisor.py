@@ -11,6 +11,8 @@ from datetime import datetime
 
 from equitex_core import clean_profile, fund_value, has_price, holding_value, loan_balance, num
 
+import equitex_ui as ui
+
 _log = logging.getLogger("equitex.finance")
 
 # ── Benchmark returns (% p.a.) ───────────────────────────────────
@@ -21,47 +23,18 @@ BENCHMARKS = {
 INFLATION = 6.0
 
 # ── Expense categories with icons ────────────────────────────────
-FIXED_EXPENSES = [
-    ("🏠", "Rent"),
-    ("🏦", "Home Loan EMI"),
-    ("🚗", "Car Loan EMI"),
-    ("🏫", "School / College Fees"),
-    ("🛡", "Life Insurance Premium"),
-    ("🏥", "Health Insurance Premium"),
-    ("🚘", "Vehicle Insurance"),
-    ("📺", "OTT / Subscriptions"),
-]
-VARIABLE_EXPENSES = [
-    ("🛒", "Groceries"),
-    ("⛽", "Fuel & Transport"),
-    ("🍽", "Dining Out"),
-    ("🎬", "Entertainment"),
-    ("👕", "Clothing & Shopping"),
-    ("💊", "Medical & Health"),
-    ("✈️", "Travel & Vacation"),
-    ("🎁", "Gifts & Personal Care"),
-    ("👨‍👩‍👧", "Parents / Dependants"),
-]
-SAVINGS_TYPES = [
-    ("🏛", "PPF"),
-    ("🎯", "NPS"),
-    ("📊", "Mutual Fund SIP"),
-    ("📈", "Stock SIP"),
-    ("🥇", "Gold SIP"),
-    ("🏦", "FD / RD"),
-    ("💵", "Emergency Fund"),
-    ("🏠", "Property EMI (Investment)"),
-]
+FIXED_EXPENSES = ["Rent", "Home Loan EMI", "Car Loan EMI", "School / College Fees", "Life Insurance Premium",
+                  "Health Insurance Premium", "Vehicle Insurance", "OTT / Subscriptions"]
+VARIABLE_EXPENSES = ["Groceries", "Fuel & Transport", "Dining Out", "Entertainment", "Clothing & Shopping",
+                     "Medical & Health", "Travel & Vacation", "Gifts & Personal Care", "Parents / Dependants"]
+SAVINGS_TYPES = ["PPF", "NPS", "Mutual Fund SIP", "Stock SIP", "Gold SIP", "FD / RD", "Emergency Fund",
+                 "Property EMI (Investment)"]
 ASSET_TYPES = ["Stocks", "Mutual Fund", "PPF", "NPS", "EPF", "FD / RD",
                "Gold", "Real Estate", "Savings Account", "Other"]
 GOAL_TYPES = ["Retirement", "Home Purchase", "Child Education",
               "Child Marriage", "Emergency Fund", "Vehicle", "Travel", "Other"]
 
-OWNER_COLORS = {
-    "self":   {"bg": "#E6F1FB", "text": "#185FA5", "border": "#B5D4F4"},
-    "spouse": {"bg": "#FBEAF0", "text": "#993556", "border": "#F4C0D1"},
-    "joint":  {"bg": "#E1F5EE", "text": "#0F6E56",  "border": "#9FE1CB"},
-}
+OWNER_COLORS = {"self": ui.SERIES[0], "spouse": ui.SERIES[4], "joint": ui.SERIES[5]}
 
 # ═══════════════════════════════════════════════════════════════════
 # HELPERS
@@ -81,12 +54,7 @@ def _values_hidden():
     return st.session_state.get("values_hidden", True)
 
 def fmt(n):
-    if n is None: return "₹0"
-    if _values_hidden(): return "••••••"
-    n = float(n)
-    if abs(n) >= 1e7:  return f"₹{n/1e7:.2f} Cr"
-    if abs(n) >= 1e5:  return f"₹{n/1e5:.2f} L"
-    return f"₹{n:,.0f}"
+    return ui.short(n)
 
 def _int(val, default=0, lo=None, hi=None):
     try: v = int(float(str(val))) if val is not None else default
@@ -141,14 +109,7 @@ def esc(v):
 # ─── Owner tag HTML ───────────────────────────────────────────────
 def owner_tag_html(owner, self_name="Self", spouse_name="Spouse"):
     label = {"self": self_name, "spouse": spouse_name, "joint": "Joint"}.get(owner, owner)
-    c = OWNER_COLORS.get(owner, OWNER_COLORS["joint"])
-    return (f'<span style="font-size:10px;font-weight:600;padding:2px 9px;border-radius:20px;'
-            f'background:{c["bg"]};color:{c["text"]};border:1px solid {c["border"]};">{esc(label)}</span>')
-
-def owner_badge_html(owner_label, oc):
-    """Minimal single-line badge — deliberately simple/isolated to avoid
-    the fragility of embedding it inside a larger multi-line HTML block."""
-    return f'<span style="font-size:9px;font-weight:600;padding:2px 7px;border-radius:20px;background:{oc["bg"]};color:{oc["text"]};border:1px solid {oc["border"]};">{esc(owner_label)}</span>'
+    return ui.tag(label)
 
 # ═══════════════════════════════════════════════════════════════════
 # PERSISTENCE — routed through equitex_store (per-account, Supabase + RLS).
@@ -164,7 +125,7 @@ def fa_save():
     if not st.session_state.get("fa_loaded"):
         fa_load()
         if not st.session_state.get("fa_loaded"):
-            st.warning("⚠️ Couldn't confirm your saved data, so this change was not saved. Please refresh.")
+            st.warning("Couldn't confirm your saved data, so this change was not saved. Please refresh.")
             return False
     return save_finance_profile(st.session_state.get("fa_profile", {}))
 
@@ -218,62 +179,13 @@ def save_assets(assets):
 # UI COMPONENTS
 # ═══════════════════════════════════════════════════════════════════
 def sec_header(title, subtitle=""):
-    st.markdown(f"""
-    <div style="margin:24px 0 14px;padding-bottom:8px;border-bottom:2px solid var(--accent-gold);">
-        <div style="font-family:'Fraunces',serif;font-size:20px;font-weight:600;
-            color:var(--text-primary);">{title}</div>
-        {f'<div style="font-family:var(--font-mono,DM Mono,monospace);font-size:10px;color:var(--text-muted);margin-top:2px;">{subtitle}</div>' if subtitle else ''}
-    </div>""", unsafe_allow_html=True)
-
-def metric_card(label, value, sub="", color="blue"):
-    color_map = {
-        "blue":   "var(--accent-blue)",   "green": "var(--accent-green)",
-        "red":    "var(--accent-red)",    "gold":  "var(--accent-gold)",
-        "cyan":   "var(--accent-cyan)",   "purple":"var(--accent-purple)",
-    }
-    c = color_map.get(color, "var(--accent-blue)")
-    st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-        border-top:3px solid {c};border-radius:8px;padding:14px 16px;margin-bottom:8px;">
-        <div style="font-family:var(--font-mono,DM Mono,monospace);font-size:9px;
-            letter-spacing:1.5px;color:var(--text-muted);">{label}</div>
-        <div style="font-size:20px;font-weight:700;color:{c};margin:4px 0;">{value}</div>
-        <div style="font-size:10px;color:var(--text-secondary);">{sub}</div>
-    </div>""", unsafe_allow_html=True)
-
-def card_row(icon_bg, icon, name, sub, tag_html, amount, amount_color, key_del=None):
-    """Render a single budget/asset row with delete button."""
-    del_btn = ""
-    col_html = f"""<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;
-        border-bottom:1px solid var(--border);background:var(--bg-card);">
-        <div style="width:28px;height:28px;border-radius:7px;background:{icon_bg};
-            display:flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0;">{icon}</div>
-        <div style="flex:1;">
-            <div style="font-size:13px;color:var(--text-primary);">{name}</div>
-            <div style="font-size:11px;color:var(--text-muted);">{sub}</div>
-        </div>
-        {tag_html}
-        <div style="font-size:14px;font-weight:600;color:{amount_color};min-width:90px;text-align:right;">{amount}</div>
-    </div>"""
-    return col_html
-
-def progress_bar(label, val, total, color="var(--accent-blue)"):
-    pct = min(100, round(val / total * 100, 1)) if total > 0 else 0
-    st.markdown(f"""<div style="margin-bottom:10px;">
-        <div style="display:flex;justify-content:space-between;font-size:12px;
-            color:var(--text-secondary);margin-bottom:4px;">
-            <span>{label}</span><span style="color:var(--text-primary);font-weight:600;">{pct}%</span>
-        </div>
-        <div style="height:5px;background:var(--border);border-radius:3px;overflow:hidden;">
-            <div style="width:{pct}%;height:100%;background:{color};border-radius:3px;"></div>
-        </div>
-    </div>""", unsafe_allow_html=True)
-
+    ui.section(title, subtitle)
 
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: FAMILY PROFILE
 # ═══════════════════════════════════════════════════════════════════
 def render_profile_section():
-    sec_header("👤 Family Profile", "YOUR FINANCIAL IDENTITY")
+    sec_header("Profile")
 
     p = get_profile()
     with st.expander("Self", expanded=True):
@@ -310,10 +222,10 @@ def render_profile_section():
 
     sc1, sc2 = st.columns([1,3])
     with sc1:
-        save_clicked = st.button("💾 Save Profile", key="fa_save_profile", type="primary", width='stretch')
+        save_clicked = st.button("Save Profile", key="fa_save_profile", type="primary", width='stretch')
     with sc2:
         if st.session_state.get("fa_last_saved"):
-            st.markdown('<div style="margin-top:8px;font-size:11px;color:var(--text-muted);">💾 <b style="color:var(--accent-green);">Saved</b></div>', unsafe_allow_html=True)
+            st.markdown('<div style="margin-top:8px;font-size:11px;color:var(--text-muted);"><b style="color:var(--accent-green);">Saved</b></div>', unsafe_allow_html=True)
 
     if save_clicked:
         p = get_profile()
@@ -338,7 +250,7 @@ def render_profile_section():
             })
         st.session_state.fa_profile = p
         fa_save()
-        st.success("✅ Profile saved!")
+        st.success("Profile saved!")
         st.rerun()
 
 
@@ -372,7 +284,7 @@ def render_add_entry_form(section_key, mk, label_options=None, label_prefix=""):
 
     form_key = f"add_form_{section_key}_{mk}"
     if not st.session_state.get(f"show_{form_key}"):
-        if st.button(f"＋ Add {label_prefix}", key=f"btn_{form_key}", width='content'):
+        if st.button(f"+ Add {label_prefix}", key=f"btn_{form_key}", width='content'):
             st.session_state[f"show_{form_key}"] = True
             st.rerun()
         return False
@@ -382,11 +294,11 @@ def render_add_entry_form(section_key, mk, label_options=None, label_prefix=""):
             fc1, fc2 = st.columns([3,2])
             with fc1:
                 if label_options:
-                    preset = st.selectbox("Preset or type custom →", ["— Custom —"] + [f"{i} {n}" for i,n in label_options], key=f"preset_{form_key}")
+                    preset = st.selectbox("Preset or type custom →", ["— Custom —"] + label_options, key=f"preset_{form_key}")
                     if preset == "— Custom —":
                         entry_label = st.text_input("Label", key=f"lbl_{form_key}", placeholder="e.g. Club membership")
                     else:
-                        entry_label = preset.split(" ",1)[1] if " " in preset else preset
+                        entry_label = preset
                         st.caption(f"Selected: **{entry_label}**")
                 else:
                     entry_label = st.text_input("Label", key=f"lbl_{form_key}", placeholder="Describe this entry")
@@ -403,7 +315,7 @@ def render_add_entry_form(section_key, mk, label_options=None, label_prefix=""):
             sa, sb, _ = st.columns([1,1,4])
             saved = False
             with sa:
-                if st.button("✅ Save", key=f"save_{form_key}", type="primary", width='stretch'):
+                if st.button("Save", key=f"save_{form_key}", type="primary", width='stretch'):
                     if entry_label and entry_amt > 0:
                         budget = get_month_budget(mk)
                         budget.setdefault(section_key, [])
@@ -413,7 +325,7 @@ def render_add_entry_form(section_key, mk, label_options=None, label_prefix=""):
                         saved = True
                         st.rerun()
             with sb:
-                if st.button("✕ Cancel", key=f"cancel_{form_key}", width='stretch'):
+                if st.button("Cancel", key=f"cancel_{form_key}", width='stretch'):
                     st.session_state[f"show_{form_key}"] = False
                     st.rerun()
     return saved
@@ -422,34 +334,16 @@ def render_add_entry_form(section_key, mk, label_options=None, label_prefix=""):
 def render_entry_list(section_key, mk, entries, icon_map, amount_color, self_name, spouse_name):
     """Render list of budget entries with delete buttons."""
     if not entries:
-        st.markdown(f'<div style="font-size:12px;color:var(--text-muted);padding:10px 0;">No entries yet — click ＋ Add to get started.</div>', unsafe_allow_html=True)
+        st.caption("Nothing entered yet.")
         return
     for i, e in enumerate(entries):
-        label  = e.get("label","")
-        amount = e.get("amount", 0)
-        owner  = e.get("owner","self")
-        # Find icon
-        icon, icon_bg = "📌", "#E6F1FB"
-        for bg_colors in [("#EAF3DE","🛒"),("#FAECE7","🏠"),("#FAEEDA","⛽"),("#FBEAF0","🍽"),
-                           ("#E1F5EE","💊"),("#EEEDFE","🏛"),("#E6F1FB","📊"),("#FAEEDA","🪙")]:
-            pass
-        # Simple color cycling
-        bg_cycle = ["#E6F1FB","#FAECE7","#EAF3DE","#FAEEDA","#FBEAF0","#EEEDFE","#E1F5EE","#FAEEDA"]
-        icon_bg = bg_cycle[i % len(bg_cycle)]
-        tag = owner_tag_html(owner, self_name, spouse_name)
-        c_row, c_del = st.columns([10,1])
-        with c_row:
-            amt_str = fmt(amount)
-            st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:9px 14px;
-                background:var(--bg-card);border:1px solid var(--border);border-radius:6px;margin-bottom:4px;">
-                <div style="width:26px;height:26px;border-radius:6px;background:{icon_bg};
-                    display:flex;align-items:center;justify-content:center;font-size:12px;flex-shrink:0;">💰</div>
-                <div style="flex:1;font-size:13px;color:var(--text-primary);">{esc(label)}</div>
-                {tag}
-                <div style="font-size:14px;font-weight:600;color:{amount_color};min-width:80px;text-align:right;">{amt_str}</div>
-            </div>""", unsafe_allow_html=True)
-        with c_del:
-            if st.button("🗑", key=f"del_{section_key}_{mk}_{i}", help="Delete"):
+        c1, c2, _ = st.columns([9, 1, 6], vertical_alignment="center")
+        with c1:
+            st.markdown(f'''<div class="eq-row" style="border:0;padding:4px 0"><b style="flex:1">{esc(e.get("label", ""))}</b>
+                {owner_tag_html(e.get("owner", "self"), self_name, spouse_name)}
+                <b style="min-width:110px;text-align:right">{ui.money(e.get("amount", 0))}</b></div>''', unsafe_allow_html=True)
+        with c2:
+            if st.button(":material/delete:", key=f"del_{section_key}_{mk}_{i}", help="Delete", type="tertiary"):
                 budget = get_month_budget(mk)
                 budget[section_key].pop(i)
                 save_month_budget(mk, budget)
@@ -457,7 +351,6 @@ def render_entry_list(section_key, mk, entries, icon_map, amount_color, self_nam
 
 
 def render_budget_section():
-    sec_header("📊 Monthly Budget", "MONTH-BY-MONTH BUDGET TRACKER")
     p = get_profile()
     self_name   = p.get("self_name") or "Self"
     spouse_name = p.get("spouse_name") or "Spouse"
@@ -479,7 +372,7 @@ def render_budget_section():
 
     MONTH_NAMES = [_month_name[i] for i in range(1, 13)]
 
-    hc1, hc2, hc3 = st.columns([2, 1, 3])
+    hc1, hc2, hc3, _ = st.columns([1.4, 1, 1.6, 2], vertical_alignment="bottom")
     with hc1:
         sel_month_name = st.selectbox(
             "Month", MONTH_NAMES,
@@ -504,15 +397,14 @@ def render_budget_section():
         prev_mk  = month_key(prev_y, prev_m)
         prev_lbl = f"{MONTH_NAMES[prev_m-1]} {prev_y}"
         if True:
-            st.markdown("<br>", unsafe_allow_html=True)
-            if st.button(f"📋 Copy from {prev_lbl}", key=f"copy_{mk}"):
+            if st.button(f"Copy from {prev_lbl}", key=f"copy_{mk}"):
                 prev_budget = get_month_budget(prev_mk)
                 curr_budget = get_month_budget(mk)
                 # Only copy if current month is empty
                 is_empty = all(len(curr_budget.get(k,[])) == 0 for k in ["income","fixed","variable","savings"])
                 if is_empty:
                     save_month_budget(mk, copy.deepcopy(prev_budget))
-                    st.success(f"✅ Copied from {prev_lbl}")
+                    st.success(f"Copied from {prev_lbl}")
                     st.rerun()
                 else:
                     st.warning("Current month already has entries. Delete them first to copy.")
@@ -525,39 +417,12 @@ def render_budget_section():
 
     total_income, total_exp, total_savings, surplus, total_fixed, total_variable = _budget_summary(budget)
 
-    # ── Summary cards ─────────────────────────────────────────
-    st.markdown("<br>", unsafe_allow_html=True)
-    sc1,sc2,sc3,sc4 = st.columns(4)
-    with sc1:
-        st.markdown(f"""<div style="background:var(--bg-secondary);border-radius:8px;padding:13px 15px;">
-            <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">TOTAL INCOME</div>
-            <div style="font-size:22px;font-weight:700;color:var(--accent-green);">{fmt(total_income)}</div>
-        </div>""", unsafe_allow_html=True)
-    with sc2:
-        st.markdown(f"""<div style="background:var(--bg-secondary);border-radius:8px;padding:13px 15px;">
-            <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">TOTAL EXPENSES</div>
-            <div style="font-size:22px;font-weight:700;color:var(--accent-red);">{fmt(total_exp)}</div>
-            <div style="font-size:10px;color:var(--text-muted);">Fixed {fmt(total_fixed)} · Var {fmt(total_variable)}</div>
-        </div>""", unsafe_allow_html=True)
-    with sc3:
-        st.markdown(f"""<div style="background:var(--bg-secondary);border-radius:8px;padding:13px 15px;">
-            <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">SAVINGS / INVEST</div>
-            <div style="font-size:22px;font-weight:700;color:var(--accent-blue);">{fmt(total_savings)}</div>
-        </div>""", unsafe_allow_html=True)
-    with sc4:
-        surp_color = "var(--accent-green)" if surplus >= 0 else "var(--accent-red)"
-        st.markdown(f"""<div style="background:var(--bg-secondary);border-radius:8px;padding:13px 15px;">
-            <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">SURPLUS</div>
-            <div style="font-size:22px;font-weight:700;color:{surp_color};">{fmt(surplus)}</div>
-            <div style="font-size:10px;color:var(--text-muted);">{'Investable' if surplus>=0 else '⚠️ Deficit'}</div>
-        </div>""", unsafe_allow_html=True)
-
-    # Progress bars
-    st.markdown("<br>", unsafe_allow_html=True)
-    if total_income > 0:
-        progress_bar("Expense ratio", total_exp, total_income,
-                     "var(--accent-red)" if total_exp/total_income > 0.7 else "var(--accent-blue)")
-        progress_bar("Savings rate", total_savings, total_income, "var(--accent-green)")
+    share = lambda v: f"{v / total_income * 100:.0f}% of income" if total_income else ""
+    ui.kpis([("Income", ui.money(total_income), "", ""),
+             ("Expenses", ui.money(total_exp), share(total_exp), ""),
+             ("Fixed / variable", f"{fmt(total_fixed)} / {fmt(total_variable)}", "", ""),
+             ("Savings", ui.money(total_savings), share(total_savings), ""),
+             ("Left over", ui.money(surplus), "Available to invest" if surplus >= 0 else "Spending more than income", "down" if surplus < 0 else "")])
 
     # ── Per-person summary (if spouse) ───────────────────────
     if has_spouse:
@@ -565,81 +430,24 @@ def render_budget_section():
         self_total   = sum(e["amount"] for e in all_entries if e.get("owner","self") == "self")
         spouse_total = sum(e["amount"] for e in all_entries if e.get("owner") == "spouse")
         joint_total  = sum(e["amount"] for e in all_entries if e.get("owner") == "joint")
-        oc = OWNER_COLORS
-        st.markdown(f"""<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:16px;">
-            <div style="background:{oc['self']['bg']};border:1px solid {oc['self']['border']};
-                border-radius:8px;padding:12px 14px;">
-                <div style="font-size:11px;color:{oc['self']['text']};font-weight:600;margin-bottom:4px;">{esc(self_name)}</div>
-                <div style="font-size:18px;font-weight:700;color:{oc['self']['text']};">{fmt(self_total)}</div>
-                <div style="font-size:10px;color:{oc['self']['text']};opacity:0.7;">Personal entries</div>
-            </div>
-            <div style="background:{oc['spouse']['bg']};border:1px solid {oc['spouse']['border']};
-                border-radius:8px;padding:12px 14px;">
-                <div style="font-size:11px;color:{oc['spouse']['text']};font-weight:600;margin-bottom:4px;">{esc(spouse_name)}</div>
-                <div style="font-size:18px;font-weight:700;color:{oc['spouse']['text']};">{fmt(spouse_total)}</div>
-                <div style="font-size:10px;color:{oc['spouse']['text']};opacity:0.7;">Personal entries</div>
-            </div>
-            <div style="background:{oc['joint']['bg']};border:1px solid {oc['joint']['border']};
-                border-radius:8px;padding:12px 14px;">
-                <div style="font-size:11px;color:{oc['joint']['text']};font-weight:600;margin-bottom:4px;">Joint / Shared</div>
-                <div style="font-size:18px;font-weight:700;color:{oc['joint']['text']};">{fmt(joint_total)}</div>
-                <div style="font-size:10px;color:{oc['joint']['text']};opacity:0.7;">Shared entries</div>
-            </div>
-        </div>""", unsafe_allow_html=True)
+        ui.bars([(self_name, self_total, ui.money(self_total), OWNER_COLORS["self"]),
+                 (spouse_name, spouse_total, ui.money(spouse_total), OWNER_COLORS["spouse"]),
+                 ("Joint", joint_total, ui.money(joint_total), OWNER_COLORS["joint"])])
 
     # ── 4 Sections: Income, Fixed, Variable, Savings ─────────
-    t1, t2, t3, t4 = st.tabs(["💰 Income", "🏠 Fixed Expenses", "🛒 Variable Expenses", "💼 Savings & Investments"])
-
-    with t1:
-        st.markdown('<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Salary, freelance, rental, side income — tag who earns what.</div>', unsafe_allow_html=True)
-        render_entry_list("income", mk, income_e, {}, "var(--accent-green)", self_name, spouse_name)
-        render_add_entry_form("income", mk, label_prefix="Income")
-
-        # Total per person
-        if income_e and has_spouse:
-            st.markdown("---")
-            self_inc_total = sum(e["amount"] for e in income_e if e.get("owner","self")=="self")
-            sp_inc_total   = sum(e["amount"] for e in income_e if e.get("owner")=="spouse")
-            ic1, ic2 = st.columns(2)
-            with ic1:
-                st.markdown(f'<div style="font-size:12px;color:var(--text-secondary);">{esc(self_name)} earns: <b style="color:var(--accent-green);">{fmt(self_inc_total)}/mo</b></div>', unsafe_allow_html=True)
-            with ic2:
-                st.markdown(f'<div style="font-size:12px;color:var(--text-secondary);">{esc(spouse_name)} earns: <b style="color:var(--accent-green);">{fmt(sp_inc_total)}/mo</b></div>', unsafe_allow_html=True)
-
-    with t2:
-        st.markdown('<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Rent, EMIs, insurance, school fees — recurring fixed monthly outflows.</div>', unsafe_allow_html=True)
-        render_entry_list("fixed", mk, fixed_e, {}, "var(--accent-red)", self_name, spouse_name)
-        render_add_entry_form("fixed", mk, label_options=FIXED_EXPENSES, label_prefix="Fixed Expense")
-
-    with t3:
-        st.markdown('<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Groceries, fuel, dining, shopping — variable monthly spends.</div>', unsafe_allow_html=True)
-        render_entry_list("variable", mk, variable_e, {}, "var(--accent-red)", self_name, spouse_name)
-        render_add_entry_form("variable", mk, label_options=VARIABLE_EXPENSES, label_prefix="Variable Expense")
-
-    with t4:
-        st.markdown('<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">SIPs, PPF, NPS, FD — savings tagged to each person flow into their assets.</div>', unsafe_allow_html=True)
-        render_entry_list("savings", mk, savings_e, {}, "var(--accent-blue)", self_name, spouse_name)
-        render_add_entry_form("savings", mk, label_options=SAVINGS_TYPES, label_prefix="Savings / Investment")
-
-        # Note about asset linking
-        if savings_e:
-            st.markdown(f"""<div style="background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.2);
-                border-radius:6px;padding:10px 14px;margin-top:10px;font-size:12px;color:var(--text-secondary);">
-                ℹ️ These savings are reflected in the <b>Assets & Net Worth</b> tab — tagged to each person's profile.
-            </div>""", unsafe_allow_html=True)
+    t = ui.tabs(["Income", "Fixed expenses", "Variable expenses", "Savings"], "bud_tabs")
+    for tab, key, entries, options, label in ((t[0], "income", income_e, None, "income"), (t[1], "fixed", fixed_e, FIXED_EXPENSES, "fixed expense"),
+                                              (t[2], "variable", variable_e, VARIABLE_EXPENSES, "variable expense"), (t[3], "savings", savings_e, SAVINGS_TYPES, "saving")):
+        if tab.open:
+            render_entry_list(key, mk, entries, {}, "", self_name, spouse_name)
+            render_add_entry_form(key, mk, label_options=options, label_prefix=label)
 
 
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: ASSETS & NET WORTH (with owner tagging)
 # ═══════════════════════════════════════════════════════════════════
 def render_assets_section():
-    sec_header("🏦 Assets & Net Worth", "ALL ASSETS — TAGGED BY OWNER")
-    st.markdown(
-        '<div style="font-size:11px;color:var(--text-muted);margin-bottom:10px;">'
-        '💡 Items tagged <b>AUTO</b> below (EPF, NPS, Gold, FDs, Real Estate) come from your wealth data — '
-        'edit those directly in the <b>✏️ Edit Holdings</b> tab, not here.</div>',
-        unsafe_allow_html=True
-    )
+    sec_header("Assets")
     p = get_profile()
     self_name   = p.get("self_name","Self")
     spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
@@ -648,7 +456,7 @@ def render_assets_section():
     assets = get_assets()
 
     # ── Add asset form ─────────────────────────────────────────
-    with st.expander("➕ Add Asset", expanded=not assets):
+    with st.expander("Add Asset", expanded=not assets):
         ac1,ac2,ac3 = st.columns(3)
         with ac1: a_name = st.text_input("Asset name", placeholder="e.g. SBI FD, PPF Account", key="fa_a_name")
         with ac2: a_type = st.selectbox("Type", ASSET_TYPES, key="fa_a_type")
@@ -668,7 +476,7 @@ def render_assets_section():
                 assets.append({"name": a_name, "type": a_type, "value": a_val,
                                 "invested": a_inv, "monthly": a_mo, "owner": a_owner_val})
                 save_assets(assets)
-                st.success(f"✅ Added {a_name}")
+                st.success(f"Added {a_name}")
                 st.rerun()
 
     # ── Also import assets from existing module (Stocks/MF/EPF/NPS) ──
@@ -679,168 +487,43 @@ def render_assets_section():
         st.info("No assets yet. Use the form above to add your first asset.")
         return
 
-    # ── Totals ─────────────────────────────────────────────────
-    total_val = sum(a.get("value",0) for a in all_display)
-    self_val  = sum(a.get("value",0) for a in all_display if a.get("owner","self") == "self")
-    sp_val    = sum(a.get("value",0) for a in all_display if a.get("owner") == "spouse")
-    joint_val = sum(a.get("value",0) for a in all_display if a.get("owner") == "joint")
-
-    vc1,vc2,vc3,vc4 = st.columns(4)
-    with vc1:
-        st.markdown(f"""<div style="background:var(--bg-secondary);border-radius:8px;padding:13px 15px;margin-bottom:12px;">
-            <div style="font-size:10px;color:var(--text-muted);">TOTAL ASSETS</div>
-            <div style="font-size:20px;font-weight:700;color:var(--accent-gold);">{fmt(total_val)}</div>
-        </div>""", unsafe_allow_html=True)
-    with vc2:
-        c = OWNER_COLORS["self"]
-        st.markdown(f"""<div style="background:{c['bg']};border:1px solid {c['border']};border-radius:8px;padding:13px 15px;margin-bottom:12px;">
-            <div style="font-size:10px;color:{c['text']};font-weight:600;">{esc(self_name)}</div>
-            <div style="font-size:20px;font-weight:700;color:{c['text']};">{fmt(self_val)}</div>
-        </div>""", unsafe_allow_html=True)
-    if has_spouse:
-        with vc3:
-            c = OWNER_COLORS["spouse"]
-            st.markdown(f"""<div style="background:{c['bg']};border:1px solid {c['border']};border-radius:8px;padding:13px 15px;margin-bottom:12px;">
-                <div style="font-size:10px;color:{c['text']};font-weight:600;">{esc(spouse_name)}</div>
-                <div style="font-size:20px;font-weight:700;color:{c['text']};">{fmt(sp_val)}</div>
-            </div>""", unsafe_allow_html=True)
-    with vc4:
-        c = OWNER_COLORS["joint"]
-        st.markdown(f"""<div style="background:{c['bg']};border:1px solid {c['border']};border-radius:8px;padding:13px 15px;margin-bottom:12px;">
-            <div style="font-size:10px;color:{c['text']};font-weight:600;">Joint</div>
-            <div style="font-size:20px;font-weight:700;color:{c['text']};">{fmt(joint_val)}</div>
-        </div>""", unsafe_allow_html=True)
-
-    # ── Asset list ─────────────────────────────────────────────
-    with st.container(border=True):
-        # Header
-        st.markdown("""<div style="display:flex;padding:8px 14px;background:var(--bg-secondary);
-            border-bottom:1px solid var(--border);font-size:10px;font-weight:600;
-            color:var(--text-muted);letter-spacing:1px;text-transform:uppercase;gap:10px;">
-            <div style="flex:2;">Asset</div><div style="flex:1;">Type</div>
-            <div style="width:80px;">Owner</div>
-            <div style="width:110px;text-align:right;">Invested</div>
-            <div style="width:110px;text-align:right;">Current Value</div>
-            <div style="width:80px;text-align:right;">P&L</div>
-        </div>""", unsafe_allow_html=True)
-
-    for i, a in enumerate(all_display):
-        val  = _flt(a.get("value",0))
-        inv  = _flt(a.get("invested",0))
-        gain = val - inv if inv > 0 else 0
-        gc   = "var(--accent-green)" if gain >= 0 else "var(--accent-red)"
-        owner = a.get("owner","self")
-        oc    = OWNER_COLORS.get(owner, OWNER_COLORS["self"])
-        owner_label = {"self": self_name, "spouse": spouse_name or "Spouse", "joint":"Joint"}.get(owner, owner)
-        is_legacy = a.get("_legacy", False)
-        real_idx = i - len(legacy_assets)  # index into `assets` (user-added only)
-        edit_key = f"editing_asset_{real_idx}"
-
-        if not is_legacy and st.session_state.get(edit_key):
-            # ── Inline edit form, pre-filled with current values ──
-            with st.container():
-                with st.container(border=True):
-                    ec1,ec2,ec3 = st.columns(3)
-                    with ec1: e_name = st.text_input("Asset name", value=a.get("name",""), key=f"e_name_{real_idx}")
-                    with ec2: e_type = st.selectbox("Type", ASSET_TYPES, index=ASSET_TYPES.index(a.get("type", ASSET_TYPES[0])) if a.get("type") in ASSET_TYPES else 0, key=f"e_type_{real_idx}")
-                    with ec3: e_val  = st.number_input("Current Value (₹)", 0, 1000000000, int(val), 10000, key=f"e_val_{real_idx}")
-                    ec4,ec5,ec6 = st.columns(3)
-                    with ec4: e_inv  = st.number_input("Amount Invested (₹)", 0, 1000000000, int(inv), 10000, key=f"e_inv_{real_idx}")
-                    with ec5: e_mo   = st.number_input("Monthly Addition (₹)", 0, 1000000, int(_flt(a.get("monthly",0))), 500, key=f"e_mo_{real_idx}")
-                    with ec6:
-                        OWNER_OPTS_E = {self_name: "self"}
-                        if has_spouse: OWNER_OPTS_E[spouse_name] = "spouse"
-                        OWNER_OPTS_E["Joint"] = "joint"
-                        owner_labels = list(OWNER_OPTS_E.keys())
-                        cur_lbl = {"self": self_name, "spouse": spouse_name, "joint": "Joint"}.get(owner, self_name)
-                        e_owner_lbl = st.selectbox("Belongs to", owner_labels,
-                                                    index=owner_labels.index(cur_lbl) if cur_lbl in owner_labels else 0,
-                                                    key=f"e_owner_{real_idx}")
-                    sc1, sc2, _ = st.columns([1,1,4])
-                    with sc1:
-                        if st.button("💾 Save", key=f"save_asset_{real_idx}", type="primary"):
-                            assets[real_idx] = {"name": e_name, "type": e_type, "value": e_val,
-                                                 "invested": e_inv, "monthly": e_mo,
-                                                 "owner": OWNER_OPTS_E[e_owner_lbl]}
-                            save_assets(assets)
-                            st.session_state[edit_key] = False
-                            st.success(f"✅ Updated {e_name}")
-                            st.rerun()
-                    with sc2:
-                        if st.button("✕ Cancel", key=f"cancel_asset_{real_idx}"):
-                            st.session_state[edit_key] = False
-                            st.rerun()
-            continue
-
-        rc1, rc2, rc3, rc4, rc5, rc_edit, rc_del = st.columns([2.2,1.2,0.9,1.1,1.1,0.5,0.5])
-        with rc1:
-            label = str(a.get('name','Asset'))
-            if is_legacy: label += "  ·  🔗 auto"
-            st.markdown(f"**{label}**")
-        with rc2:
-            st.caption(str(a.get('type','—')))
-        with rc3:
-            st.markdown(owner_badge_html(owner, oc), unsafe_allow_html=True)
-        with rc4:
-            st.markdown(f"<div style='text-align:right;font-size:12px;color:var(--text-secondary);'>{fmt(inv) if inv>0 else '—'}</div>", unsafe_allow_html=True)
-        with rc5:
-            gain_txt = fmt(gain) if inv > 0 else "—"
-            gcol = "var(--accent-green)" if (inv<=0 or gain>=0) else "var(--accent-red)"
-            st.markdown(f"""<div style='text-align:right;'>
-                <div style='font-size:13px;font-weight:600;color:var(--accent-gold);'>{fmt(val)}</div>
-                <div style='font-size:10px;color:{gcol};'>{gain_txt}</div>
-            </div>""", unsafe_allow_html=True)
-        c_edit, c_del = rc_edit, rc_del
-        with c_edit:
-            if not is_legacy:
-                if st.button("✏️", key=f"edit_asset_{real_idx}", help="Edit"):
-                    st.session_state[edit_key] = True
-                    st.rerun()
-            else:
-                st.markdown('<div style="height:36px;"></div>', unsafe_allow_html=True)
-        with c_del:
-            if not is_legacy:
-                if st.button("🗑", key=f"del_asset_{i}", help="Delete"):
-                    assets.pop(real_idx)
-                    save_assets(assets)
-                    st.rerun()
-            else:
-                st.markdown('<div style="height:36px;"></div>', unsafe_allow_html=True)
-
-    # ── Asset allocation chart ─────────────────────────────────
-    if all_display:
-        st.markdown("<br>", unsafe_allow_html=True)
-        by_type = {}
-        for a in all_display:
-            t = a.get("type","Other")
-            by_type[t] = by_type.get(t,0) + _flt(a.get("value",0))
-        labels = [k for k,v in by_type.items() if v>0]
-        values = [v for v in by_type.values() if v>0]
-        if labels:
-            fig = go.Figure(go.Pie(
-                labels=labels, values=values, hole=0.52,
-                textinfo="label+percent",
-                textfont=dict(size=10, color="#192623"),
-                marker=dict(colors=["#4a9eff","#3ecf8e","#c9a84c","#a78bfa","#2dd4bf",
-                                     "#f59e0b","#e05252","#64748b","#34d399","#f87171"]),
-                hovertemplate="%{label}<br>%{value:,.0f}<br>%{percent}<extra></extra>",
-            ))
-            fig.update_layout(
-                paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                font=dict(family="DM Mono", size=9, color="var(--text-secondary)"),
-                legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(size=9), orientation="h"),
-                height=300, margin=dict(l=10,r=10,t=10,b=10),
-                annotations=[dict(text=fmt(total_val), x=0.5, y=0.5,
-                    font=dict(size=11, color="#192623", family="DM Mono"), showarrow=False)]
-            )
-            st.plotly_chart(fig, width='stretch')
-
+    names = {"self": self_name, "spouse": spouse_name or "Spouse", "joint": "Joint"}
+    by_owner = {k: sum(num(a.get("value")) for a in all_display if a.get("owner", "self") == k) for k in names}
+    ui.kpis([("Total assets", ui.money(sum(by_owner.values())), "", "")] +
+            [(names[k], ui.money(v), "", "") for k, v in by_owner.items() if v or k == "self"])
+    total = sum(by_owner.values()) or 1
+    ui.table([{"Asset": a.get("name", "Asset"), "Type": a.get("type", ""), "Owner": names.get(a.get("owner", "self"), ""),
+               "Invested": num(a.get("invested")) or None, "Value": num(a.get("value")),
+               "Gain": num(a.get("value")) - num(a.get("invested")) if num(a.get("invested")) else None, "Share": num(a.get("value")) / total * 100,
+               "Edited in": "Below" if a.get("_legacy") and a.get("type") not in ("Stocks", "Mutual Fund") else "Portfolio" if a.get("_legacy") else "Here"} for a in all_display],
+             {"Invested": "money", "Value": "money", "Gain": "gain", "Share": "pct"}, key="asset_table")
+    if not assets:
+        return
+    with st.expander("Edit or remove an asset"):
+        i = st.selectbox("Asset", range(len(assets)), format_func=lambda k: f"{assets[k].get('name')} · {assets[k].get('type')}", key="ea_sel")
+        a = assets[i]
+        c1, c2, c3 = st.columns(3)
+        with c1: name = st.text_input("Name", value=a.get("name", ""), key=f"e_name_{i}")
+        with c2: typ = st.selectbox("Type", ASSET_TYPES, index=ASSET_TYPES.index(a["type"]) if a.get("type") in ASSET_TYPES else 0, key=f"e_type_{i}")
+        with c3: value = st.number_input("Current value (₹)", 0, 1000000000, int(num(a.get("value"))), 10000, key=f"e_val_{i}")
+        c4, c5, c6 = st.columns(3)
+        with c4: inv = st.number_input("Amount invested (₹)", 0, 1000000000, int(num(a.get("invested"))), 10000, key=f"e_inv_{i}")
+        with c5: mo = st.number_input("Monthly addition (₹)", 0, 1000000, int(num(a.get("monthly"))), 500, key=f"e_mo_{i}")
+        owners = ["self"] + (["spouse"] if has_spouse else []) + ["joint"]
+        with c6: own = st.selectbox("Belongs to", owners, index=owners.index(a.get("owner")) if a.get("owner") in owners else 0,
+                                    format_func=names.get, key=f"e_owner_{i}")
+        s1, s2, _ = st.columns([1, 1, 4])
+        if s1.button("Save", key=f"save_asset_{i}", type="primary", width="stretch"):
+            assets[i] = {**a, "name": name, "type": typ, "value": value, "invested": inv, "monthly": mo, "owner": own}
+            save_assets(assets); st.rerun()
+        if s2.button("Remove", key=f"del_asset_{i}", width="stretch"):
+            assets.pop(i); save_assets(assets); st.rerun()
 
 def render_wealth_holdings_section():
     """Direct edit forms for EPF, NPS, Gold, FDs, and Real Estate — the
     categories that previously could ONLY be set via a one-time Excel
     Template import, with no way to update them afterward."""
-    sec_header("✏️ Edit Wealth Holdings", "EPF · NPS · GOLD · FIXED DEPOSITS · REAL ESTATE")
+    sec_header("Retirement, gold, deposits and property")
     p = get_profile()
     self_name   = p.get("self_name","Self")
     spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
@@ -849,10 +532,10 @@ def render_wealth_holdings_section():
     if has_spouse: OWNER_BASE[spouse_name] = "spouse"
     OWNER_BASE["Joint"] = "joint"
 
-    htabs = st.tabs(["📋 EPF & NPS", "🪙 Gold", "🏛 Fixed Deposits", "🏠 Real Estate"])
+    htabs = ui.tabs(["EPF and NPS", "Gold", "Fixed deposits", "Property"], "wh_tabs")
 
     # ══════════════════════ EPF & NPS ══════════════════════
-    with htabs[0]:
+    if htabs[0].open:
         st.markdown("**EPF**")
         c1,c2,c3 = st.columns(3)
         with c1: epf_bal = st.number_input("EPF Balance (₹)", 0, 100000000, int(_flt(p.get("epf_balance",0))), 10000, key="wh_epf_bal")
@@ -870,18 +553,18 @@ def render_wealth_holdings_section():
         if has_spouse:
             sp_nps = st.number_input(f"{spouse_name}'s NPS Balance (₹)", 0, 100000000, int(_flt(p.get("spouse_nps",0))), 10000, key="wh_sp_nps")
 
-        if st.button("💾 Save EPF & NPS", key="wh_save_epf_nps", type="primary"):
+        if st.button("Save EPF & NPS", key="wh_save_epf_nps", type="primary"):
             p.update({"epf_balance":epf_bal, "epf_monthly":epf_mo, "epf_employer":epf_emp, "spouse_epf":sp_epf,
                       "nps_balance":nps_bal, "nps_monthly":nps_mo, "spouse_nps":sp_nps})
             st.session_state.fa_profile = p
             fa_save()
-            st.success("✅ EPF & NPS updated")
+            st.success("EPF & NPS updated")
             st.rerun()
 
     # ══════════════════════ GOLD ══════════════════════
-    with htabs[1]:
+    if htabs[1].open:
         gold_list = p.get("gold_list", [])
-        with st.expander("➕ Add Gold Holding", expanded=not gold_list):
+        with st.expander("Add Gold Holding", expanded=not gold_list):
             gc1,gc2,gc3 = st.columns(3)
             with gc1: g_type = st.selectbox("Type", ["Physical Jewellery","Coins/Bars","Digital Gold","SGB (Sovereign Gold Bond)"], key="wh_g_type")
             with gc2: g_grams = st.number_input("Grams", 0.0, 100000.0, 0.0, 1.0, key="wh_g_grams")
@@ -895,7 +578,7 @@ def render_wealth_holdings_section():
                                        "owner":OWNER_BASE[g_owner_lbl], "sgb_units":0, "sgb_issue_price":0})
                     p["gold_list"] = gold_list
                     st.session_state.fa_profile = p; fa_save()
-                    st.success("✅ Added"); st.rerun()
+                    st.success("Added"); st.rerun()
 
         for i, g in enumerate(gold_list):
             ek = f"wh_edit_gold_{i}"
@@ -918,15 +601,15 @@ def render_wealth_holdings_section():
                                                         key=f"wh_ge_owner_{i}")
                         sv1,sv2,_ = st.columns([1,1,4])
                         with sv1:
-                            if st.button("💾 Save", key=f"wh_gsave_{i}", type="primary"):
+                            if st.button("Save", key=f"wh_gsave_{i}", type="primary"):
                                 gold_list[i] = {"type":e_type,"grams":e_grams,"rate":e_rate,"invested":e_inv,
                                                  "owner":OWNER_BASE[e_owner_lbl],"sgb_units":g.get("sgb_units",0),"sgb_issue_price":g.get("sgb_issue_price",0)}
                                 p["gold_list"] = gold_list
                                 st.session_state.fa_profile = p; fa_save()
                                 st.session_state[ek] = False
-                                st.success("✅ Updated"); st.rerun()
+                                st.success("Updated"); st.rerun()
                         with sv2:
-                            if st.button("✕ Cancel", key=f"wh_gcancel_{i}"):
+                            if st.button("Cancel", key=f"wh_gcancel_{i}"):
                                 st.session_state[ek] = False; st.rerun()
             else:
                 r1, r2, r3 = st.columns([6,1,1])
@@ -937,17 +620,17 @@ def render_wealth_holdings_section():
                         <div style="flex:1;text-align:right;font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(gval)}</div>
                     </div>""", unsafe_allow_html=True)
                 with r2:
-                    if st.button("✏️", key=f"wh_gedit_{i}", help="Edit"):
+                    if st.button(":material/edit:", key=f"wh_gedit_{i}", help="Edit"):
                         st.session_state[ek] = True; st.rerun()
                 with r3:
-                    if st.button("🗑", key=f"wh_gdel_{i}", help="Delete"):
+                    if st.button(":material/delete:", key=f"wh_gdel_{i}", help="Delete"):
                         gold_list.pop(i); p["gold_list"]=gold_list
                         st.session_state.fa_profile=p; fa_save(); st.rerun()
 
     # ══════════════════════ FIXED DEPOSITS ══════════════════════
-    with htabs[2]:
+    if htabs[2].open:
         fd_list = p.get("fd_list", [])
-        with st.expander("➕ Add Fixed Deposit", expanded=not fd_list):
+        with st.expander("Add Fixed Deposit", expanded=not fd_list):
             fc1,fc2,fc3,fc4,fc5 = st.columns(5)
             with fc1: f_bank = st.text_input("Bank", key="wh_f_bank")
             with fc2: f_amt  = st.number_input("Amount (₹)", 0, 100000000, 0, 10000, key="wh_f_amt")
@@ -960,7 +643,7 @@ def render_wealth_holdings_section():
                                     "owner":OWNER_BASE[f_owner_lbl]})
                     p["fd_list"] = fd_list
                     st.session_state.fa_profile = p; fa_save()
-                    st.success("✅ Added"); st.rerun()
+                    st.success("Added"); st.rerun()
 
         for i, f in enumerate(fd_list):
             ek = f"wh_edit_fd_{i}"
@@ -979,15 +662,15 @@ def render_wealth_holdings_section():
                                 key=f"wh_fe_owner_{i}")
                         sv1,sv2,_ = st.columns([1,1,4])
                         with sv1:
-                            if st.button("💾 Save", key=f"wh_fsave_{i}", type="primary"):
+                            if st.button("Save", key=f"wh_fsave_{i}", type="primary"):
                                 fd_list[i] = {"bank":e_bank,"type":"FD","amount":e_amt,"rate":e_rate,"months":e_mo,
                                               "owner":OWNER_BASE[e_owner_lbl]}
                                 p["fd_list"] = fd_list
                                 st.session_state.fa_profile = p; fa_save()
                                 st.session_state[ek] = False
-                                st.success("✅ Updated"); st.rerun()
+                                st.success("Updated"); st.rerun()
                         with sv2:
-                            if st.button("✕ Cancel", key=f"wh_fcancel_{i}"):
+                            if st.button("Cancel", key=f"wh_fcancel_{i}"):
                                 st.session_state[ek] = False; st.rerun()
             else:
                 r1, r2, r3 = st.columns([6,1,1])
@@ -998,17 +681,17 @@ def render_wealth_holdings_section():
                         <div style="flex:1;text-align:right;font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(f.get('amount',0))}</div>
                     </div>""", unsafe_allow_html=True)
                 with r2:
-                    if st.button("✏️", key=f"wh_fedit_{i}", help="Edit"):
+                    if st.button(":material/edit:", key=f"wh_fedit_{i}", help="Edit"):
                         st.session_state[ek] = True; st.rerun()
                 with r3:
-                    if st.button("🗑", key=f"wh_fdel_{i}", help="Delete"):
+                    if st.button(":material/delete:", key=f"wh_fdel_{i}", help="Delete"):
                         fd_list.pop(i); p["fd_list"]=fd_list
                         st.session_state.fa_profile=p; fa_save(); st.rerun()
 
     # ══════════════════════ REAL ESTATE ══════════════════════
-    with htabs[3]:
+    if htabs[3].open:
         re_list = p.get("re_list", [])
-        with st.expander("➕ Add Property", expanded=not re_list):
+        with st.expander("Add Property", expanded=not re_list):
             rc1,rc2 = st.columns(2)
             with rc1: r_name = st.text_input("Property Name", placeholder="e.g. Home, Plot in Pune", key="wh_r_name")
             with rc2:
@@ -1027,7 +710,7 @@ def render_wealth_holdings_section():
                                      "rent":r_rent, "loan":r_loan, "owner":OWNER_BASE[r_owner_lbl]})
                     p["re_list"] = re_list
                     st.session_state.fa_profile = p; fa_save()
-                    st.success("✅ Added"); st.rerun()
+                    st.success("Added"); st.rerun()
 
         for i, r in enumerate(re_list):
             ek = f"wh_edit_re_{i}"
@@ -1054,15 +737,15 @@ def render_wealth_holdings_section():
                                                         key=f"wh_re_owner_{i}")
                         sv1,sv2,_ = st.columns([1,1,4])
                         with sv1:
-                            if st.button("💾 Save", key=f"wh_resave_{i}", type="primary"):
+                            if st.button("Save", key=f"wh_resave_{i}", type="primary"):
                                 re_list[i] = {"name":e_name,"type":e_type,"purchased":e_buy,"current":e_cur,
                                               "rent":e_rent,"loan":e_loan,"owner":OWNER_BASE[e_owner_lbl]}
                                 p["re_list"] = re_list
                                 st.session_state.fa_profile = p; fa_save()
                                 st.session_state[ek] = False
-                                st.success("✅ Updated"); st.rerun()
+                                st.success("Updated"); st.rerun()
                         with sv2:
-                            if st.button("✕ Cancel", key=f"wh_recancel_{i}"):
+                            if st.button("Cancel", key=f"wh_recancel_{i}"):
                                 st.session_state[ek] = False; st.rerun()
             else:
                 r1c, r2c, r3c = st.columns([6,1,1])
@@ -1073,10 +756,10 @@ def render_wealth_holdings_section():
                         <div style="flex:1;text-align:right;font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(r.get('current',0))}</div>
                     </div>""", unsafe_allow_html=True)
                 with r2c:
-                    if st.button("✏️", key=f"wh_redit_{i}", help="Edit"):
+                    if st.button(":material/edit:", key=f"wh_redit_{i}", help="Edit"):
                         st.session_state[ek] = True; st.rerun()
                 with r3c:
-                    if st.button("🗑", key=f"wh_rdel_{i}", help="Delete"):
+                    if st.button(":material/delete:", key=f"wh_rdel_{i}", help="Delete"):
                         re_list.pop(i); p["re_list"]=re_list
                         st.session_state.fa_profile=p; fa_save(); st.rerun()
 
@@ -1154,7 +837,6 @@ def avg_monthly_expenses(p):
 # SECTION: FAMILY DASHBOARD
 # ═══════════════════════════════════════════════════════════════════
 def render_family_dashboard():
-    sec_header("👨‍👩‍👧 Family Dashboard", "COMBINED WEALTH · INDIVIDUAL SNAPSHOT")
     p = get_profile()
     self_name   = p.get("self_name","Self")
     spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
@@ -1190,83 +872,30 @@ def render_family_dashboard():
     def _loans_of(owner):
         return sum(num(l.get("outstanding")) for l in p.get("loan_list", []) if l.get("owner", "self") == owner)
 
-    # ── Family net worth banner ───────────────────────────────
-    st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-        border-left:4px solid var(--accent-gold);border-radius:10px;
-        padding:20px 24px;margin-bottom:20px;display:flex;
-        justify-content:space-between;align-items:center;">
-        <div>
-            <div style="font-size:20px;font-weight:700;color:var(--text-primary);">
-                {esc(self_name)}{"  +  " + esc(spouse_name) if has_spouse else ""} — Family Wealth</div>
-            <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">
-                {month_label(mk)} · {len(all_assets)} assets tracked</div>
-        </div>
-        <div style="text-align:right;">
-            <div style="font-size:10px;color:var(--text-muted);letter-spacing:2px;">FAMILY NET WORTH</div>
-            <div style="font-size:32px;font-weight:800;color:var(--accent-gold);">{fmt(nw["net"])}</div>
-            <div style="font-size:11px;color:var(--text-muted);">
-                Assets {fmt(nw["gross"])} · Loans {fmt(nw["loans"])} ·
-                +{fmt(total_sav)}/mo savings this month</div>
-        </div>
-    </div>""", unsafe_allow_html=True)
+    sr = total_sav / total_inc * 100 if total_inc else None
+    ui.kpis([("Family net worth", fmt(nw["net"]), f"Assets {fmt(nw['gross'])} · Loans {fmt(nw['loans'])}", ""),
+             ("Combined income", fmt(total_inc), month_label(mk), ""), ("Expenses", fmt(total_exp), "", ""), ("Savings", fmt(total_sav), "", ""),
+             ("Savings rate", ui.pct(sr, False) if sr is not None else "—", "20% is a common target", "")])
+    d = ui.tabs(["Who owns what", "One person", "By asset type"], "fam_tabs")
 
-    # ── 3-tab dashboard ───────────────────────────────────────
-    dt1, dt2, dt3 = st.tabs(["📊 Overview", "👤 Individual", "🏦 Asset Breakdown"])
-
-    with dt1:
-        # Monthly cashflow cards
-        cc1,cc2,cc3,cc4 = st.columns(4)
-        with cc1: metric_card("COMBINED INCOME",   fmt(total_inc),  f"{month_label(mk)}", "green")
-        with cc2: metric_card("COMBINED EXPENSES", fmt(total_exp),  "Fixed + Variable", "red")
-        with cc3: metric_card("COMBINED SAVINGS",  fmt(total_sav),  "Invested this month", "blue")
-        with cc4:
-            sr = round(total_sav/total_inc*100,1) if total_inc>0 else 0
-            metric_card("SAVINGS RATE", f"{sr}%", "Target: 20%+", "green" if sr>=20 else "gold")
-
-        # Net worth composition
-        st.markdown("<br>", unsafe_allow_html=True)
-        if has_spouse:
-            self_pct   = round(self_nw / total_nw * 100, 1) if total_nw > 0 else 0
-            spouse_pct = round(spouse_nw / total_nw * 100, 1) if total_nw > 0 else 0
-            joint_pct  = round(joint_val / total_nw * 100, 1) if total_nw > 0 else 0
-            oc = OWNER_COLORS
-            # Stacked bar
-            st.markdown(f'<div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">WEALTH OWNERSHIP DISTRIBUTION</div>', unsafe_allow_html=True)
-            bar_html = f"""<div style="height:24px;border-radius:4px;overflow:hidden;display:flex;margin-bottom:8px;">
-                <div style="width:{self_pct}%;background:{oc['self']['text']};display:flex;align-items:center;
-                    justify-content:center;font-size:10px;color:#fff;font-weight:600;
-                    {"min-width:40px;" if self_pct>8 else ""}">{self_pct if self_pct>5 else ""}{"%" if self_pct>5 else ""}</div>
-                <div style="width:{spouse_pct}%;background:{oc['spouse']['text']};display:flex;align-items:center;
-                    justify-content:center;font-size:10px;color:#fff;font-weight:600;
-                    {"min-width:40px;" if spouse_pct>8 else ""}">{spouse_pct if spouse_pct>5 else ""}{"%" if spouse_pct>5 else ""}</div>
-                <div style="width:{joint_pct}%;background:{oc['joint']['text']};display:flex;align-items:center;
-                    justify-content:center;font-size:10px;color:#fff;font-weight:600;
-                    {"min-width:40px;" if joint_pct>8 else ""}">{joint_pct if joint_pct>5 else ""}{"%" if joint_pct>5 else ""}</div>
-            </div>
-            <div style="display:flex;gap:16px;font-size:11px;margin-bottom:16px;">
-                <span style="color:{oc['self']['text']};"><span style="width:10px;height:10px;border-radius:2px;background:{oc['self']['text']};display:inline-block;margin-right:4px;"></span>{esc(self_name)}: {fmt(self_nw)}</span>
-                {"<span style='color:" + oc['spouse']['text'] + ";'><span style='width:10px;height:10px;border-radius:2px;background:" + oc['spouse']['text'] + ";display:inline-block;margin-right:4px;'></span>" + esc(spouse_name) + ": " + fmt(spouse_nw) + "</span>" if has_spouse else ""}
-                <span style="color:{oc['joint']['text']};"><span style="width:10px;height:10px;border-radius:2px;background:{oc['joint']['text']};display:inline-block;margin-right:4px;"></span>Joint: {fmt(joint_val)}</span>
-            </div>"""
-            st.markdown(bar_html, unsafe_allow_html=True)
-
+    if d[0].open:
+        ui.bars([(self_name, self_nw, fmt(self_nw), OWNER_COLORS["self"])] +
+                ([(spouse_name, spouse_nw, fmt(spouse_nw), OWNER_COLORS["spouse"])] if has_spouse else []) +
+                [("Joint", joint_val, fmt(joint_val), OWNER_COLORS["joint"])], scale=total_nw)
         # Loans
         loans = p.get("loan_list",[])
         total_debt = sum(_flt(l.get("outstanding",0)) for l in loans)
         total_emi  = sum(_flt(l.get("emi",0)) for l in loans)
         if total_debt > 0:
-            mc1,mc2 = st.columns(2)
-            with mc1: metric_card("TOTAL DEBT",   fmt(total_debt), f"{len(loans)} loan(s)", "red")
-            with mc2: metric_card("MONTHLY EMI",  fmt(total_emi),  "Total committed", "red")
+            ui.kpis([("Loans", fmt(total_debt), f"{len(loans)} loan(s)", ""), ("Monthly EMI", fmt(total_emi), "", "")])
 
-    with dt2:
+    if d[1].open:
         # Individual toggle
         persons = [self_name]
         if has_spouse: persons.append(spouse_name)
         sel_person = st.radio("View profile for", persons, horizontal=True, key="fam_person_sel")
         is_self = (sel_person == self_name)
         owner_key = "self" if is_self else "spouse"
-        oc = OWNER_COLORS[owner_key]
 
         p_income  = self_inc   if is_self else spouse_inc
         p_expense = self_exp   if is_self else spouse_exp
@@ -1277,112 +906,36 @@ def render_family_dashboard():
         # Add half of joint
         p_nw_with_joint = p_nw + joint_val / 2 - _loans_of(owner_key) - _loans_of("joint") / 2
 
-        # Profile card
-        initials = sel_person[:1].upper()
-        st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-            border-radius:10px;padding:18px;margin-bottom:16px;
-            display:flex;align-items:center;gap:16px;">
-            <div style="width:50px;height:50px;border-radius:50%;background:{oc['bg']};
-                border:2px solid {oc['border']};display:flex;align-items:center;
-                justify-content:center;font-size:20px;font-weight:700;color:{oc['text']};
-                flex-shrink:0;">{esc(initials)}</div>
-            <div style="flex:1;">
-                <div style="font-size:18px;font-weight:700;color:var(--text-primary);">{esc(sel_person)}</div>
-                <div style="font-size:11px;color:var(--text-muted);">{month_label(mk)} snapshot</div>
-            </div>
-            <div style="text-align:right;">
-                <div style="font-size:10px;color:var(--text-muted);">Personal net worth</div>
-                <div style="font-size:22px;font-weight:700;color:{oc['text']};">{fmt(p_nw_with_joint)}</div>
-                <div style="font-size:10px;color:var(--text-muted);">incl. ½ of joint assets, less loans</div>
-            </div>
-        </div>""", unsafe_allow_html=True)
+        ui.kpis([("Personal net worth", fmt(p_nw_with_joint), "Includes half of joint assets, less loans", ""), ("Income", fmt(p_income), "", ""),
+                 ("Expenses", fmt(p_expense), "", ""), ("Savings", fmt(p_savings), "", ""), ("Left over", fmt(p_surplus), "", "down" if p_surplus < 0 else "")])
+        rows = [(a, 1) for a in p_assets] + [(a, .5) for a in joint_assets]
+        if rows:
+            ui.table([{"Asset": a.get("name", ""), "Type": a.get("type", ""), "Share": "Joint, half" if f < 1 else "Own", "Value": num(a.get("value")) * f} for a, f in rows],
+                     {"Value": "money"}, key="fam_assets")
 
-        # Stats
-        ic1,ic2,ic3,ic4 = st.columns(4)
-        with ic1: metric_card("INCOME",   fmt(p_income),  "This month",   "green")
-        with ic2: metric_card("EXPENSES", fmt(p_expense), "Pays for",     "red")
-        with ic3: metric_card("SAVINGS",  fmt(p_savings), "Investing",    "blue")
-        with ic4:
-            metric_card("SURPLUS", fmt(p_surplus),
-                        "Remaining" if p_surplus>=0 else "⚠️ Overspent",
-                        "green" if p_surplus>=0 else "red")
-
-        # Their assets
-        if p_assets:
-            st.markdown('<div style="font-size:11px;font-weight:600;color:var(--text-muted);margin:14px 0 8px;letter-spacing:1px;">PERSONAL ASSETS</div>', unsafe_allow_html=True)
-            for a in p_assets:
-                val = _flt(a.get("value",0))
-                inv = _flt(a.get("invested",0))
-                gain = val - inv if inv > 0 else 0
-                gc = "var(--accent-green)" if gain>=0 else "var(--accent-red)"
-                st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:8px 12px;
-                    background:var(--bg-secondary);border-radius:6px;margin-bottom:4px;">
-                    <div style="flex:2;font-size:13px;color:var(--text-primary);">{esc(a.get('name','—'))}</div>
-                    <div style="flex:1;font-size:11px;color:var(--text-muted);">{esc(a.get('type','—'))}</div>
-                    <div style="font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(val)}</div>
-                    {"<div style='font-size:11px;color:" + gc + ";margin-left:8px;'>" + fmt(gain) + "</div>" if inv>0 else ""}
-                </div>""", unsafe_allow_html=True)
-        # Joint assets
-        if joint_assets:
-            st.markdown('<div style="font-size:11px;font-weight:600;color:var(--text-muted);margin:14px 0 8px;letter-spacing:1px;">JOINT ASSETS (50% SHARE)</div>', unsafe_allow_html=True)
-            for a in joint_assets:
-                val = _flt(a.get("value",0)) / 2
-                st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:8px 12px;
-                    background:var(--bg-secondary);border-radius:6px;margin-bottom:4px;">
-                    <div style="flex:2;font-size:13px;color:var(--text-primary);">{esc(a.get('name','—'))}</div>
-                    <div style="flex:1;font-size:11px;color:var(--text-muted);">{esc(a.get('type','—'))} · Joint</div>
-                    <div style="font-size:13px;font-weight:600;color:var(--accent-cyan);">{fmt(val)}</div>
-                </div>""", unsafe_allow_html=True)
-
-    with dt3:
-        # By asset type stacked bar
-        if all_assets:
-            type_self   = {}
-            type_spouse = {}
-            type_joint  = {}
-            for a in all_assets:
-                t = a.get("type","Other")
-                v = _flt(a.get("value",0))
-                if a.get("owner","self") == "self":   type_self[t]   = type_self.get(t,0)   + v
-                elif a.get("owner") == "spouse":      type_spouse[t] = type_spouse.get(t,0) + v
-                else:                                 type_joint[t]  = type_joint.get(t,0)  + v
-
-            all_types = sorted(set(list(type_self)+list(type_spouse)+list(type_joint)))
-            oc = OWNER_COLORS
-            fig = go.Figure()
-            fig.add_trace(go.Bar(name=self_name,
-                x=all_types, y=[type_self.get(t,0)/1e5 for t in all_types],
-                marker_color=oc["self"]["text"]))
-            if has_spouse:
-                fig.add_trace(go.Bar(name=spouse_name,
-                    x=all_types, y=[type_spouse.get(t,0)/1e5 for t in all_types],
-                    marker_color=oc["spouse"]["text"]))
-            fig.add_trace(go.Bar(name="Joint",
-                x=all_types, y=[type_joint.get(t,0)/1e5 for t in all_types],
-                marker_color=oc["joint"]["text"]))
-            fig.update_layout(
-                barmode="stack", height=340,
-                paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                font=dict(family="DM Mono", size=9, color="#4A5A56"),
-                legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(size=9), orientation="h", y=-0.2),
-                xaxis=dict(gridcolor="rgba(128,128,128,0.2)"),
-                yaxis=dict(gridcolor="rgba(128,128,128,0.2)", title="₹ Lakhs"),
-                margin=dict(l=30,r=10,t=10,b=60),
-            )
-            st.plotly_chart(fig, width='stretch')
-        else:
-            st.info("Add assets to see the breakdown chart.")
+    if d[2].open:
+        if not all_assets:
+            ui.empty("No assets yet", "Add them on the Wealth page."); return
+        types = sorted({a.get("type", "Other") for a in all_assets})
+        fig = go.Figure()
+        for key, label in (("self", self_name), ("spouse", spouse_name), ("joint", "Joint")):
+            if key == "spouse" and not has_spouse: continue
+            fig.add_trace(go.Bar(name=label, x=types, y=[sum(num(a.get("value")) for a in all_assets if a.get("type", "Other") == t and a.get("owner", "self") == key) / 1e5 for t in types],
+                                 marker=dict(color=OWNER_COLORS[key], line=dict(color=ui.PANEL, width=1)), hovertemplate="₹%{y:.2f} L"))
+        fig.update_layout(barmode="stack"); fig.update_yaxes(title_text="₹ lakh", showticklabels=not ui.hidden())
+        if ui.hidden(): fig.update_traces(hoverinfo="skip", hovertemplate=None)
+        ui.plot(fig, key="fam_chart")
 
 
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: LIABILITIES (preserved from original)
 # ═══════════════════════════════════════════════════════════════════
 def render_liabilities_section():
-    sec_header("💳 Liabilities", "LOANS, EMIs & DEBT MANAGEMENT")
+    sec_header("Loans")
     p = get_profile()
     loan_list = pget("loan_list", [])
 
-    with st.expander("➕ Add Loan / EMI", expanded=not loan_list):
+    with st.expander("Add Loan / EMI", expanded=not loan_list):
         lc1,lc2,lc3 = st.columns(3)
         with lc1: l_type = st.selectbox("Loan Type", ["Home Loan","Car Loan","Personal Loan","Education Loan","Credit Card","Other"], key="fa_l_type")
         with lc2: l_bank = st.text_input("Lender / Bank", key="fa_l_bank")
@@ -1410,31 +963,28 @@ def render_liabilities_section():
     if loan_list:
         total_os  = sum(_flt(l.get("outstanding",0)) for l in loan_list)
         total_emi = sum(_flt(l.get("emi",0)) for l in loan_list)
-        mc1, mc2 = st.columns(2)
-        with mc1: metric_card("TOTAL OUTSTANDING", fmt(total_os), f"{len(loan_list)} loan(s)", "red")
-        with mc2: metric_card("TOTAL MONTHLY EMI", fmt(total_emi), "Committed outflow", "red")
-        st.markdown("<br>", unsafe_allow_html=True)
-        for i, l in enumerate(loan_list):
-            os = _flt(l.get("outstanding",0))
-            emi= _flt(l.get("emi",0))
-            rate=_flt(l.get("rate",0))
-            mos= _int(l.get("months",0))
-            owner= l.get("owner","self")
-            tag = owner_tag_html(owner, p.get("self_name","Self"), p.get("spouse_name","Spouse"))
-            c1, c2 = st.columns([6,1])
-            with c1:
-                st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;
-                    background:var(--bg-card);border:1px solid var(--border);border-radius:6px;margin-bottom:4px;">
-                    <div style="flex:2;font-size:13px;color:var(--text-primary);">{esc(l.get('name',l.get('type','Loan')))}</div>
-                    <div style="flex:1;font-size:12px;color:var(--accent-red);font-weight:600;">{fmt(os)}</div>
-                    <div style="font-size:11px;color:var(--text-secondary);">{fmt(emi)}/mo · {rate}% · {mos}mo left</div>
-                    {tag}
-                </div>""", unsafe_allow_html=True)
-            with c2:
-                if st.button("🗑", key=f"del_loan_{i}"):
-                    loan_list.pop(i); set_profile("loan_list", loan_list); fa_save(); st.rerun()
-        if st.button("💾 Save Changes", key="fa_loans_save"):
-            set_profile("loan_list", loan_list); st.success("✅ Saved") if fa_save() else None
+        names = {"self": p.get("self_name", "Self"), "spouse": p.get("spouse_name", "Spouse"), "joint": "Joint"}
+        payoff = lambda l: loan_balance(l, 10**4)
+        ui.kpis([("Outstanding", ui.money(total_os), f"{len(loan_list)} loan(s)", ""), ("Monthly EMI", ui.money(total_emi), "", ""),
+                 ("Highest rate", ui.pct(max(num(l.get("rate")) for l in loan_list), False), "Usually the first to prepay", "")])
+        ui.table([{"Loan": l.get("name") or l.get("type"), "Belongs to": names.get(l.get("owner", "self"), ""), "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")),
+                   "Rate": num(l.get("rate")), "Months left": num(l.get("months")), "Left after term": payoff(l)} for l in loan_list],
+                 {"Outstanding": "money", "EMI": "money", "Rate": "pct", "Months left": "int", "Left after term": "money"}, key="loan_table")
+        if any(payoff(l) > max(1000, num(l.get("outstanding")) * .02) for l in loan_list):
+            st.caption("'Left after term' above zero means the EMI and months entered don't fully repay that loan. Check those details.")
+        with st.expander("Edit or remove a loan"):
+            i = st.selectbox("Loan", range(len(loan_list)), format_func=lambda k: loan_list[k].get("name") or "Loan", key="el_sel")
+            l = loan_list[i]
+            e1, e2, e3, e4 = st.columns(4)
+            upd = {"outstanding": e1.number_input("Outstanding (₹)", 0, 500000000, int(num(l.get("outstanding"))), 10000, key=f"el_os_{i}"),
+                   "emi": e2.number_input("EMI (₹)", 0, 5000000, int(num(l.get("emi"))), 1000, key=f"el_emi_{i}"),
+                   "rate": e3.number_input("Interest rate %", 0.0, 50.0, num(l.get("rate")), 0.1, key=f"el_rate_{i}"),
+                   "months": e4.number_input("Months left", 0, 600, int(num(l.get("months"))), 1, key=f"el_mo_{i}")}
+            s1, s2, _ = st.columns([1, 1, 4])
+            if s1.button("Save", key=f"el_save_{i}", type="primary", width="stretch"):
+                loan_list[i] = {**l, **upd}; set_profile("loan_list", loan_list); fa_save(); st.rerun()
+            if s2.button("Remove", key=f"del_loan_{i}", width="stretch"):
+                loan_list.pop(i); set_profile("loan_list", loan_list); fa_save(); st.rerun()
     else:
         st.info("No loans added. Use the form above to add your first loan.")
 
@@ -1443,11 +993,11 @@ def render_liabilities_section():
 # SECTION: GOALS (preserved + enhanced)
 # ═══════════════════════════════════════════════════════════════════
 def render_goals_section():
-    sec_header("🎯 Financial Goals", "PLAN · TRACK · ACHIEVE")
+    sec_header("Goals")
     p = get_profile()
     goal_list = pget("goal_list", [])
 
-    with st.expander("➕ Add Goal", expanded=not goal_list):
+    with st.expander("Add Goal", expanded=not goal_list):
         gc1,gc2,gc3 = st.columns(3)
         with gc1: g_type = st.selectbox("Goal Type", GOAL_TYPES, key="fa_g_type")
         with gc2: g_name = st.text_input("Goal Name", placeholder="e.g. Retire at 55", key="fa_g_name")
@@ -1461,31 +1011,16 @@ def render_goals_section():
             set_profile("goal_list", goal_list); fa_save(); st.rerun()
 
     if goal_list:
-        gcols = st.columns(min(len(goal_list), 3))
         for i, g in enumerate(goal_list):
-            target = _flt(g.get("target",0))
-            saved  = _flt(g.get("saved",0))
-            pct_done = min(round(saved/target*100,1) if target>0 else 0, 100)
-            needed = max(0, target - saved)
-            years  = _int(g.get("years",10))
-            monthly_needed = needed/years/12 if years > 0 else needed
-            g_color = "var(--accent-green)" if pct_done>=100 else ("var(--accent-gold)" if pct_done>=50 else "var(--accent-red)")
-            with gcols[i % 3]:
-                st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-                    border-radius:8px;padding:14px 16px;margin-bottom:8px;">
-                    <div style="font-size:12px;font-weight:600;color:var(--text-primary);">{esc(g.get('name','Goal'))}</div>
-                    <div style="font-size:10px;color:var(--text-muted);margin:2px 0 8px;">
-                        {esc(g.get('type','—'))} · Target: {fmt(target)} · {years}y</div>
-                    <div style="height:6px;background:var(--border);border-radius:3px;margin-bottom:6px;">
-                        <div style="height:6px;width:{pct_done}%;background:{g_color};border-radius:3px;"></div>
-                    </div>
-                    <div style="display:flex;justify-content:space-between;font-size:11px;">
-                        <span style="color:{g_color};">{pct_done}% funded</span>
-                        <span style="color:var(--text-muted);">{fmt(monthly_needed)}/mo needed</span>
-                    </div>
-                </div>""", unsafe_allow_html=True)
-                if st.button("🗑 Remove", key=f"del_goal_{i}", width='stretch'):
+            target, saved, years = num(g.get("target")), num(g.get("saved")), num(g.get("years"), 10)
+            done = min(100, saved / target * 100) if target else 0
+            a1, a2 = st.columns([12, 1], vertical_alignment="center")
+            with a1:
+                ui.bars([(g.get("name", "Goal"), done, f"{done:.0f}% · {fmt(saved)} of {fmt(target)} · {years:.0f} year{'s' if years != 1 else ''} · {fmt(max(0, target - saved) / max(1, years * 12))} a month")], scale=100)
+            with a2:
+                if st.button(":material/delete:", key=f"del_goal_{i}", help="Remove goal", type="tertiary"):
                     goal_list.pop(i); set_profile("goal_list", goal_list); fa_save(); st.rerun()
+        st.caption("The monthly figure ignores investment growth, so it is on the safe side.")
     else:
         st.info("No goals set yet. Add your first financial goal above.")
 
@@ -1516,10 +1051,10 @@ def compute_net_worth(p, rates, years):
 
 
 def render_projections_section():
-    sec_header("📈 Projections", "5 / 10 / 15 / 20 YEAR NET WORTH OUTLOOK")
+    sec_header("Projections", "Based on the growth rates you set")
     p = get_profile()
 
-    with st.expander("⚙ Growth Rate Assumptions", expanded=False):
+    with st.expander("Growth Rate Assumptions", expanded=False):
         rate_cols = st.columns(4)
         rate_keys = list(BENCHMARKS.keys())
         rate_labels = {"stocks":"Stocks","mf":"MF","epf":"EPF","nps":"NPS",
@@ -1556,59 +1091,22 @@ def render_projections_section():
     proj_net  = nw_data.get(horizon,{}).get("net",0)
     proj_debt = nw_data.get(horizon,{}).get("debt",0)
 
-    sc1,sc2,sc3,sc4 = st.columns(4)
-    with sc1: metric_card("CURRENT NET WORTH", fmt(cur_gross-cur_debt), "gross − debt", "blue")
-    with sc2: metric_card(f"NET WORTH IN {horizon}Y", fmt(proj_net), "at current rate", "green")
-    with sc3: metric_card("REMAINING DEBT", fmt(proj_debt), f"in {horizon} years", "red")
-    with sc4:
-        growth = ((proj_net/max(1,cur_gross-cur_debt))-1)*100 if (cur_gross-cur_debt)>0 else 0
-        metric_card(f"{horizon}Y GROWTH", f"{growth:.0f}%", "total growth", "gold")
-
-    st.markdown("<br>", unsafe_allow_html=True)
-    COLORS = {"Stocks":"#4a9eff","Mutual Funds":"#3ecf8e","EPF / PF":"#c9a84c",
-               "NPS":"#a78bfa","FD / Savings":"#2dd4bf","Gold":"#f59e0b",
-               "Real Estate":"#e05252","Insurance":"#64748b"}
-
-    col_pie, col_bar = st.columns(2)
-    with col_pie:
-        pie_labels = [k for k,v in cur_bd.items() if v>0]
-        pie_values = [v for v in cur_bd.values() if v>0]
-        if pie_values:
-            fig_pie = go.Figure(go.Pie(
-                labels=pie_labels, values=pie_values,
-                marker=dict(colors=[COLORS.get(l,"#888") for l in pie_labels]),
-                hole=0.52, textinfo="label+percent",
-                textfont=dict(size=9, color="#192623"),
-            ))
-            fig_pie.update_layout(
-                title=dict(text="Current Asset Allocation", font=dict(size=12,color="#192623")),
-                paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                font=dict(family="DM Mono",size=9,color="#4A5A56"),
-                legend=dict(bgcolor="rgba(0,0,0,0)",font=dict(size=8),orientation="v"),
-                height=320, margin=dict(l=10,r=10,t=40,b=10),
-                annotations=[dict(text=fmt(cur_gross-cur_debt),x=0.5,y=0.5,
-                    font=dict(size=11,color="#192623",family="DM Mono"),showarrow=False)]
-            )
-            st.plotly_chart(fig_pie, width='stretch')
-
-    with col_bar:
-        plot_years = [y for y in years_list if y<=horizon]
-        fig_bar = go.Figure()
-        fig_bar.add_trace(go.Bar(name="Gross Assets", x=[f"Y{y}" for y in plot_years],
-            y=[nw_data[y]["gross"]/1e5 for y in plot_years], marker_color="#3ecf8e"))
-        fig_bar.add_trace(go.Bar(name="Liabilities", x=[f"Y{y}" for y in plot_years],
-            y=[nw_data[y]["debt"]/1e5 for y in plot_years], marker_color="#e05252"))
-        fig_bar.add_trace(go.Scatter(name="Net Worth", x=[f"Y{y}" for y in plot_years],
-            y=[nw_data[y]["net"]/1e5 for y in plot_years],
-            mode="lines+markers", line=dict(color="#c9a84c",width=2,dash="dot")))
-        fig_bar.update_layout(barmode="group",
-            title=dict(text="Assets vs Liabilities (₹ Lakhs)",font=dict(size=12,color="#192623")),
-            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-            font=dict(family="DM Mono",size=9,color="#4A5A56"),
-            legend=dict(bgcolor="rgba(0,0,0,0)",font=dict(size=8),orientation="h",y=-0.2),
-            xaxis=dict(gridcolor="rgba(128,128,128,0.2)"), yaxis=dict(gridcolor="rgba(128,128,128,0.2)",title="₹ Lakhs"),
-            height=320, margin=dict(l=30,r=10,t=40,b=30))
-        st.plotly_chart(fig_bar, width='stretch')
+    ui.kpis([("Net worth today", fmt(cur_gross - cur_debt), "", ""), (f"In {horizon} years", fmt(proj_net), "If the growth rates hold", ""),
+             ("In today's money", fmt(proj_net / (1 + num(pget("inflation_rate", INFLATION)) / 100) ** horizon), "After inflation", ""),
+             ("Loans then", fmt(proj_debt), "", "")])
+    ys = [0] + [y for y in years_list if y <= horizon]
+    path = {0: cur_net, **{y: nw_data[y]["net"] for y in years_list}}
+    fig = go.Figure(go.Scatter(x=ys, y=[path[y] / 1e5 for y in ys], mode="lines+markers", line=dict(color=ui.SERIES[0], width=2), marker=dict(size=8),
+                               fill="tozeroy", fillcolor="rgba(57,135,229,.10)", hovertemplate="₹%{y:,.1f} L<extra></extra>"))
+    fig.update_yaxes(title_text="₹ lakh", showticklabels=not ui.hidden()); fig.update_xaxes(tickvals=ys, ticktext=["Now"] + [f"{y} yr" for y in ys[1:]], range=[-.15, horizon * 1.03])
+    if ui.hidden(): fig.update_traces(hoverinfo="skip", hovertemplate=None)
+    left, right = st.columns([1.6, 1])
+    with left:
+        ui.section("Net worth path"); ui.plot(fig, height=300, legend=False, key="proj_chart")
+    with right:
+        ui.section(f"Mix in {horizon} years")
+        mix = sorted(((k, v) for k, v in breakdowns[horizon].items() if v > 0), key=lambda x: -x[1])
+        if mix: ui.bars([(k, v, fmt(v)) for k, v in mix])
 
     # Retirement readiness
     self_age      = p.get("self_age", 30)
@@ -1619,27 +1117,15 @@ def render_projections_section():
     target_corpus = ann_exp_ret * 25
     net_at_ret,*_ = compute_net_worth(p, rates, yrs_to_ret)
     readiness     = min(100, int(net_at_ret/max(1,target_corpus)*100))
-    r_color = "var(--accent-green)" if readiness>=80 else ("var(--accent-gold)" if readiness>=50 else "var(--accent-red)")
-    r_label = "ON TRACK ✅" if readiness>=80 else ("NEEDS ATTENTION ⚠️" if readiness>=50 else "CRITICAL 🚨")
-
-    st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-        border-radius:10px;padding:20px 24px;margin:16px 0;">
-        <div style="font-family:DM Mono,monospace;font-size:10px;color:var(--text-muted);margin-bottom:8px;">RETIREMENT READINESS</div>
-        <div style="display:flex;align-items:center;gap:24px;">
-            <div style="font-size:48px;font-weight:700;color:{r_color};">{readiness}<span style="font-size:20px;">/100</span></div>
-            <div>
-                <div style="font-size:14px;font-weight:600;color:{r_color};margin-bottom:4px;">{r_label}</div>
-                <div style="font-size:11px;color:var(--text-secondary);">Retire at {retire_age} · {yrs_to_ret} years away</div>
-                <div style="font-size:11px;color:var(--text-secondary);">Target: <b style="color:var(--accent-gold);">{fmt(target_corpus)}</b> · Projected: <b style="color:{r_color};">{fmt(net_at_ret)}</b></div>
-            </div>
-        </div>
-        <div style="height:8px;background:var(--border);border-radius:4px;margin-top:12px;">
-            <div style="width:{readiness}%;height:100%;background:{r_color};border-radius:4px;"></div>
-        </div>
-    </div>""", unsafe_allow_html=True)
+    ui.section("Retirement readiness", f"Retire at {retire_age}, {yrs_to_ret} years away")
+    if monthly_exp:
+        ui.kpis([("Readiness", f"{readiness} / 100", "On track" if readiness >= 80 else "Needs attention" if readiness >= 50 else "Well short", "up" if readiness >= 80 else "warn" if readiness >= 50 else "down"),
+                 ("Projected savings", fmt(net_at_ret), "Net worth at retirement", ""), ("Needed", fmt(target_corpus), "25 times yearly spending, after inflation", "")])
+    else:
+        ui.rows(["Enter a monthly budget to see how much retirement would cost."])
 
     # Tax snapshot
-    sec_header("🧾 Tax Optimisation", "80C / 80D / NPS — OLD TAX REGIME ONLY")
+    sec_header("Tax deductions", "Old tax regime only")
     st.caption("These deductions apply only if you choose the old tax regime. NPS counts towards the extra ₹50,000 first; only the rest uses the 80C limit.")
     epf_yr      = p.get("epf_monthly",0)*12
     nps_yr      = p.get("nps_monthly",0)*12
@@ -1647,10 +1133,9 @@ def render_projections_section():
     health_prem = sum(num(i.get("premium")) for i in p.get("ins_list",[]) if i.get("type")=="Health")
     nps_80ccd   = min(nps_yr, 50000)
     total_80c   = min(epf_yr + (nps_yr - nps_80ccd) + ins_prem, 150000)
-    tc1,tc2,tc3 = st.columns(3)
-    with tc1: metric_card("80C UTILISED", fmt(total_80c), f"Limit ₹1.5L · {'✅ Maxed' if total_80c>=150000 else f'Room: {fmt(150000-total_80c)}'}", "green" if total_80c>=150000 else "gold")
-    with tc2: metric_card("80CCD(1B) NPS", fmt(nps_80ccd), f"₹50K limit · {'✅ Maxed' if nps_80ccd>=50000 else f'Room: {fmt(50000-nps_80ccd)}'}", "green" if nps_80ccd>=50000 else "gold")
-    with tc3: metric_card("80D HEALTH", fmt(health_prem), f"{'✅ Covered' if health_prem>0 else '⚠️ No health cover'}", "green" if health_prem>0 else "red")
+    ui.kpis([("80C used", fmt(total_80c), "Limit reached" if total_80c >= 150000 else f"{fmt(150000 - total_80c)} still available", ""),
+             ("80CCD(1B), NPS", fmt(nps_80ccd), "Limit reached" if nps_80ccd >= 50000 else f"{fmt(50000 - nps_80ccd)} still available", ""),
+             ("80D, health insurance", fmt(health_prem), "" if health_prem else "No health cover entered", "" if health_prem else "warn")])
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1713,14 +1198,14 @@ def build_financial_context(p, scope="all"):
 
 
 GUIDED_QUESTIONS = [
-    ("🏠 Can I buy a house?", "Based on my profile, can I afford to buy a house? What price range, EMI, and impact on retirement?"),
-    ("📈 Retirement readiness?", "Analyse my retirement readiness. Am I saving enough? What should I change?"),
-    ("👶 Child education plan", "Plan for child's higher education — corpus needed, how to invest, am I on track?"),
-    ("🧾 Reduce my taxes?", "Suggest specific actions to optimise tax — 80C, 80D, NPS, ELSS and other deductions."),
-    ("🛡 Insurance adequate?", "Analyse my insurance coverage — life, health. Where are the gaps?"),
-    ("💰 Invest my surplus?", "Given my surplus, risk profile and goals, how should I invest? Specific action plan."),
-    ("⚖️ Prepay loans?", "Should I prepay any loan vs invest? Give me the numbers and recommendation."),
-    ("📊 Full health check", "Comprehensive assessment — strengths, weaknesses, top 5 actions to take now."),
+    ("Can I buy a house?", "Based on my profile, can I afford to buy a house? What price range, EMI, and impact on retirement?"),
+    ("Retirement readiness?", "Analyse my retirement readiness. Am I saving enough? What should I change?"),
+    ("Child education plan", "Plan for child's higher education — corpus needed, how to invest, am I on track?"),
+    ("Reduce my taxes?", "Suggest specific actions to optimise tax — 80C, 80D, NPS, ELSS and other deductions."),
+    ("Insurance adequate?", "Analyse my insurance coverage — life, health. Where are the gaps?"),
+    ("Invest my surplus?", "Given my surplus, risk profile and goals, how should I invest? Specific action plan."),
+    ("Prepay loans?", "Should I prepay any loan vs invest? Give me the numbers and recommendation."),
+    ("Full health check", "Comprehensive assessment — strengths, weaknesses, top 5 actions to take now."),
 ]
 
 GROQ_API_URL    = "https://api.groq.com/openai/v1/chat/completions"
@@ -1748,10 +1233,9 @@ def _call_groq(api_key, system, messages, max_tokens=2000):
 
 
 def render_ai_advisor_section(scope="all"):
-    sec_header("🤖 AI Financial Advisor", "POWERED BY LLAMA 3.3 VIA GROQ (FREE)")
     p = get_profile()
     if scope in ("wealth", "budget", "all") and not p.get("self_name"):
-        st.info("👤 Fill in Wealth → Profile first so the AI has your financial context.")
+        st.info("Fill in Wealth → Profile first so the AI has your financial context.")
         return
     if scope == "stocks" and not any(pf.get("stocks") for pf in current_portfolios()):
         st.info("Add stocks on the Portfolio page first."); return
@@ -1762,36 +1246,22 @@ def render_ai_advisor_section(scope="all"):
     groq_key  = st.session_state.get("groq_api_key","")
 
     if not groq_key:
-        st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-            border-radius:10px;padding:20px 24px;margin-bottom:16px;">
-            <div style="font-size:15px;font-weight:600;color:var(--text-primary);margin-bottom:8px;">
-                Connect your free Groq API key to activate AI Advisor</div>
-            <div style="font-size:12px;color:var(--text-secondary);margin-bottom:12px;">
-                <b>Step 1.</b> Visit <a href="{GROQ_SIGNUP_URL}" target="_blank"
-                    style="color:var(--accent-blue);">console.groq.com</a> and create a free account<br>
-                <b>Step 2.</b> Go to API Keys → Create new key<br>
-                <b>Step 3.</b> Paste it below and click Save
-            </div>
-            <div style="font-size:11px;color:var(--text-muted);">
-                ✅ Free: 14,400 req/day · 6,000 tokens/min · No billing required<br>
-                🔒 Key stored in session only — never persisted to disk
-            </div>
-        </div>""", unsafe_allow_html=True)
-        col_in, col_btn = st.columns([4,1])
+        ui.section("Connect Groq to start")
+        st.markdown(f"Create a free key at [console.groq.com]({GROQ_SIGNUP_URL}) under **API Keys**, then paste it here. It stays in this session only and is never saved.")
+        col_in, col_btn = st.columns([4,1], vertical_alignment="bottom")
         with col_in:
             entered = st.text_input("Paste Groq API key", type="password", key="fa_groq_key_input", placeholder="gsk_...")
         with col_btn:
-            st.markdown("<br>", unsafe_allow_html=True)
-            if st.button("Save & Activate", key="fa_save_groq", type="primary", width='stretch'):
+            if st.button("Connect", key="fa_save_groq", type="primary", width='stretch'):
                 if entered.strip().startswith("gsk_"):
                     st.session_state.groq_api_key = entered.strip()
-                    st.success("✅ Groq key saved!")
+                    st.success("Groq key saved!")
                     st.rerun()
                 elif entered.strip():
                     st.error("Should start with gsk_ — check and retry.")
         return
 
-    with st.expander(f"🔑 Groq API Key — ✅ Active ({groq_key[:8]}...)", expanded=False):
+    with st.expander("Groq key connected"):
         new_k = st.text_input("New API key", type="password", key="fa_groq_key_change", placeholder="gsk_...")
         ca, cb = st.columns(2)
         with ca:
@@ -1801,14 +1271,7 @@ def render_ai_advisor_section(scope="all"):
             if st.button("Remove", key="fa_groq_remove"):
                 del st.session_state["groq_api_key"]; st.rerun()
 
-    st.markdown('''<div style="background:var(--bg-card);border:1px solid var(--border);
-        border-radius:8px;padding:11px 16px;margin:0 0 14px;">
-        <span style="font-size:11px;color:var(--text-secondary);">
-        💡 With each question, <b>''' + AI_SCOPES[scope] + '''</b> (including names and amounts) are sent to Groq.
-        &nbsp;·&nbsp; Model: <b style="color:var(--accent-blue);">Llama 3.3 70B</b> via Groq (free)
-        </span></div>''', unsafe_allow_html=True)
-
-    st.markdown('<div style="font-family:DM Mono,monospace;font-size:10px;color:var(--text-muted);margin-bottom:8px;">QUICK QUESTIONS</div>', unsafe_allow_html=True)
+    st.caption(f"With each question, {AI_SCOPES[scope]} (including names and amounts) are sent to Groq.")
     q_cols = st.columns(4)
     for i, (label, prompt) in enumerate(GUIDED_QUESTIONS):
         with q_cols[i%4]:
@@ -1816,25 +1279,14 @@ def render_ai_advisor_section(scope="all"):
                 st.session_state.fa_pending_q = prompt
                 st.rerun()
 
-    st.markdown("<br>", unsafe_allow_html=True)
     if "fa_chat_history" not in st.session_state:
         st.session_state.fa_chat_history = []
 
     for msg in st.session_state.fa_chat_history:
-        is_user = msg["role"] == "user"
-        bg  = "var(--bg-secondary)" if is_user else "var(--bg-card)"
-        bdr = "var(--border)"       if is_user else "var(--accent-blue)"
-        aln = "flex-end"            if is_user else "flex-start"
-        lbl = "YOU" if is_user else "AI ADVISOR · LLAMA 3.3"
-        lc  = "var(--text-muted)"   if is_user else "var(--accent-blue)"
-        st.markdown(f'''<div style="display:flex;justify-content:{aln};margin-bottom:10px;">
-            <div style="max-width:90%;background:{bg};border:1px solid {bdr};
-                border-radius:10px;padding:13px 17px;">
-                <div style="font-family:DM Mono,monospace;font-size:9px;color:{lc};
-                    margin-bottom:6px;letter-spacing:1px;">{lbl}</div>
-                <div style="font-size:13px;color:var(--text-primary);line-height:1.8;
-                    white-space:pre-wrap;">{esc(msg["content"])}</div>
-            </div></div>''', unsafe_allow_html=True)
+        me = msg["role"] == "user"
+        st.markdown(f'''<div style="display:flex;justify-content:{"flex-end" if me else "flex-start"}">
+            <div style="max-width:80ch;padding:12px 16px;border-radius:8px;font-size:14px;line-height:1.65;white-space:pre-wrap;color:var(--text-primary);
+            background:var({"--bg-secondary" if me else "--bg-card"});border:1px solid var(--border)">{esc(msg["content"])}</div></div>''', unsafe_allow_html=True)
 
     pending = st.session_state.pop("fa_pending_q", "")
     if pending and "fa_user_question" in st.session_state:
@@ -1845,9 +1297,9 @@ def render_ai_advisor_section(scope="all"):
         placeholder="e.g. 'Am I on track for retirement?' · 'How to reduce my tax?'")
 
     c1, c2, _ = st.columns([1,1,4])
-    with c1: send = st.button("📤 Ask", key="fa_send", type="primary", width='stretch')
+    with c1: send = st.button("Ask", key="fa_send", type="primary", width='stretch')
     with c2:
-        if st.button("🗑 Clear", key="fa_clear_chat", width='stretch'):
+        if st.button("Clear", key="fa_clear_chat", width='stretch'):
             st.session_state.fa_chat_history = []; st.rerun()
 
     if send and user_q.strip():
@@ -1863,8 +1315,8 @@ def render_ai_advisor_section(scope="all"):
             except ValueError as ve:
                 st.session_state.fa_chat_history.pop()
                 err = str(ve)
-                if err=="invalid_key": st.error("🔑 Invalid Groq key — update it above.")
-                elif err=="rate_limit": st.warning("⏳ Rate limited. Wait 10s and retry.")
+                if err=="invalid_key": st.error("Invalid Groq key — update it above.")
+                elif err=="rate_limit": st.warning("Rate limited. Wait 10s and retry.")
                 else:
                     _log.error("Groq error: %s", err)
                     st.error("The AI service could not answer right now. Please try again in a moment.")
@@ -1897,131 +1349,31 @@ def render_overview_section():
     nw = net_worth_summary(p)
     all_assets, total_nw, total_debt, net_worth = nw["assets"], nw["gross"], nw["loans"], nw["net"]
 
-    # ── Header banner ──────────────────────────────────────────
-    nw_color = "var(--accent-green)" if net_worth >= 0 else "var(--accent-red)"
-    st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-        border-left:4px solid var(--accent-gold);border-radius:10px;
-        padding:20px 24px;margin-bottom:20px;
-        display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
-        <div>
-            <div style="font-size:22px;font-weight:700;color:var(--text-primary);">
-                {esc(self_name)}{"  &  " + esc(spouse_name) if has_spouse else ""} — Financial Overview</div>
-            <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">
-                Age {p.get('self_age','—')} · Retire at {p.get('self_retire','—')} · {p.get('self_risk','—')} Risk
-                · {month_label(mk)}</div>
-        </div>
-        <div style="text-align:right;">
-            <div style="font-size:10px;color:var(--text-muted);letter-spacing:2px;">FAMILY NET WORTH</div>
-            <div style="font-size:30px;font-weight:800;color:{nw_color};">{fmt(net_worth)}</div>
-            <div style="font-size:10px;color:var(--text-secondary);">Assets {fmt(total_nw)} · Debt −{fmt(total_debt)}</div>
-        </div>
-    </div>""", unsafe_allow_html=True)
-
-    # ── 4 top metrics ──────────────────────────────────────────
-    mc1,mc2,mc3,mc4 = st.columns(4)
-    with mc1: metric_card("MONTHLY INCOME",   fmt(total_income),  f"{month_label(mk)}", "green")
-    with mc2: metric_card("MONTHLY EXPENSES", fmt(total_exp),     "Fixed + Variable", "red")
-    with mc3: metric_card("SAVINGS THIS MONTH",fmt(total_sav),    "Invested", "blue")
-    with mc4: metric_card("FREE SURPLUS",     fmt(surplus),
-                          "Investable" if surplus>=0 else "⚠️ Deficit",
-                          "green" if surplus>=0 else "red")
-
-    # ── Asset breakdown ────────────────────────────────────────
-    sec_header("🏦 Assets Breakdown")
-    if all_assets:
-        left, right = st.columns(2)
-        with left:
-            with st.container(border=True):
-                for a in all_assets:
-                    val = _flt(a.get("value",0))
-                    pct = round(val/total_nw*100,1) if total_nw>0 else 0
-                    owner = a.get("owner","self")
-                    oc = OWNER_COLORS.get(owner, OWNER_COLORS["self"])
-                    owner_label = {"self":self_name,"spouse":spouse_name or "Spouse","joint":"Joint"}.get(owner,owner)
-                    st.markdown(f"""<div style="display:flex;align-items:center;padding:7px 0;
-                        border-bottom:1px solid var(--border);">
-                        <div style="flex:2;font-size:12px;color:var(--text-secondary);">{esc(a.get('name','—'))}</div>
-                        <div style="flex:1;height:4px;background:var(--border);border-radius:2px;margin:0 8px;">
-                            <div style="width:{pct}%;height:100%;background:var(--accent-blue);border-radius:2px;"></div>
-                        </div>
-                        <span style="font-size:9px;padding:1px 6px;border-radius:10px;
-                            background:{oc['bg']};color:{oc['text']};margin-right:8px;">{esc(owner_label)}</span>
-                        <div style="font-size:12px;font-weight:600;color:var(--text-primary);min-width:80px;text-align:right;">{fmt(val)}</div>
-                    </div>""", unsafe_allow_html=True)
-        with right:
-            # Budget donut for current month
-            if total_exp > 0 or total_sav > 0:
-                surplus_for_chart = max(0, surplus)
-                chart_labels = ["Fixed Expenses","Variable Expenses","Savings","Surplus"]
-                chart_values = [total_fixed, total_variable, total_sav, surplus_for_chart]
-                chart_colors = ["#e05252","#f59e0b","#3ecf8e","#4a9eff"]
-                fig = go.Figure(go.Pie(
-                    labels=chart_labels, values=chart_values,
-                    hole=0.52, textinfo="label+percent",
-                    textfont=dict(size=9,color="#192623"),
-                    marker=dict(colors=chart_colors),
-                ))
-                fig.update_layout(
-                    title=dict(text=f"Budget — {month_label(mk)}", font=dict(size=11,color="#192623")),
-                    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                    font=dict(family="DM Mono",size=9,color="#4A5A56"),
-                    legend=dict(bgcolor="rgba(0,0,0,0)",font=dict(size=8),orientation="h"),
-                    height=300, margin=dict(l=10,r=10,t=40,b=10),
-                    annotations=[dict(text=fmt(total_income),x=0.5,y=0.5,
-                        font=dict(size=10,color="#192623",family="DM Mono"),showarrow=False)]
-                )
-                st.plotly_chart(fig, width='stretch')
-    else:
-        st.info("Add assets in the Assets tab to see your breakdown here.")
-
-    # ── Goals summary ──────────────────────────────────────────
-    goals = p.get("goal_list",[])
-    if goals:
-        sec_header("🎯 Goals")
-        gcols = st.columns(min(len(goals),3))
-        for gi, g in enumerate(goals[:6]):
-            target = _flt(g.get("target",0))
-            saved  = _flt(g.get("saved",0))
-            pct_done = min(round(saved/target*100,1) if target>0 else 0,100)
-            with gcols[gi%3]:
-                g_color = "var(--accent-green)" if pct_done>=100 else ("var(--accent-gold)" if pct_done>=50 else "var(--accent-red)")
-                st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--border);
-                    border-radius:8px;padding:14px 16px;margin-bottom:8px;">
-                    <div style="font-size:12px;font-weight:600;color:var(--text-primary);">{esc(g.get('name','Goal'))}</div>
-                    <div style="font-size:10px;color:var(--text-muted);margin:2px 0 8px;">Target: {fmt(target)} · {g.get('years','?')}y</div>
-                    <div style="height:5px;background:var(--border);border-radius:3px;margin-bottom:4px;">
-                        <div style="height:5px;width:{pct_done}%;background:{g_color};border-radius:3px;"></div>
-                    </div>
-                    <div style="font-size:10px;color:{g_color};">{pct_done}% funded · {fmt(saved)} saved</div>
-                </div>""", unsafe_allow_html=True)
-
-    # ── Quick edit ─────────────────────────────────────────────
-    sec_header("✏️ Quick Edit")
-    st.caption("Edit values directly here without switching tabs.")
-    with st.expander("👤 Income", expanded=False):
-        qc1,qc2,qc3 = st.columns(3)
-        with qc1: new_inc   = st.number_input("Monthly Income (₹)", 0, 10000000, _int(p.get("self_monthly_inc",0)), 5000, key="ov_inc")
-        with qc2: new_bonus = st.number_input("Annual Bonus (₹)",   0, 10000000, _int(p.get("self_bonus",0)),       10000, key="ov_bonus")
-        with qc3: new_age   = st.number_input("Your Age", 18, 80, _int(p.get("self_age",30),30,18,80), key="ov_age")
-        if st.button("💾 Save", key="ov_save_inc"):
-            p.update({"self_monthly_inc":new_inc,"self_bonus":new_bonus,"self_age":new_age})
-            st.session_state.fa_profile = p; fa_save(); st.rerun()
-
-    with st.expander("💳 Loans", expanded=False):
-        loans_e = copy.deepcopy(p.get("loan_list",[]))
-        if loans_e:
-            for li, loan in enumerate(loans_e):
-                lc1,lc2,lc3,lc4 = st.columns([3,2,2,1])
-                with lc1: loans_e[li]["name"]        = st.text_input("Name", value=loan.get("name",""), key=f"ov_ln{li}")
-                with lc2: loans_e[li]["outstanding"]  = st.number_input("Outstanding", 0, 500000000, _int(loan.get("outstanding",0)), 10000, key=f"ov_lo{li}")
-                with lc3: loans_e[li]["emi"]          = st.number_input("EMI", 0, 500000, _int(loan.get("emi",0)), 1000, key=f"ov_le{li}")
-                with lc4:
-                    if st.button("🗑", key=f"ov_ldel{li}"):
-                        loans_e.pop(li); p["loan_list"] = loans_e
-                        st.session_state.fa_profile = p; fa_save(); st.rerun()
-            if st.button("💾 Save Loans", key="ov_save_loans"):
-                p["loan_list"] = loans_e; st.session_state.fa_profile = p; fa_save(); st.rerun()
-        else: st.info("No loans. Add them in the Liabilities tab.")
+    ui.kpis([("Family net worth", fmt(net_worth), f"Assets {fmt(total_nw)} · Loans {fmt(total_debt)}", ""),
+             ("Income", fmt(total_income), month_label(mk), ""), ("Expenses", fmt(total_exp), "", ""), ("Savings", fmt(total_sav), "", ""),
+             ("Left over", fmt(surplus), "", "down" if surplus < 0 else "")])
+    left, right = st.columns([1.5, 1])
+    with left:
+        ui.section("Assets")
+        if all_assets:
+            ranked = sorted(all_assets, key=lambda a: -num(a.get("value")))
+            ui.bars([(a.get("name", ""), num(a.get("value")), f"{fmt(a.get('value'))} · {num(a.get('value')) / (total_nw or 1) * 100:.0f}%", OWNER_COLORS.get(a.get("owner", "self"), OWNER_COLORS["self"])) for a in ranked[:12]])
+            if has_spouse:
+                st.markdown(" ".join(f'<span style="font-size:12px;color:var(--text-muted);margin-right:14px"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:{OWNER_COLORS[k]};margin-right:6px"></i>{esc(n)}</span>'
+                                     for k, n in (("self", self_name), ("spouse", spouse_name), ("joint", "Joint"))), unsafe_allow_html=True)
+        else:
+            ui.empty("No assets yet", "Add them in the Assets tab.")
+    with right:
+        ui.section("Where the money goes", month_label(mk))
+        if total_income or total_exp:
+            ui.bars([("Fixed", total_fixed, fmt(total_fixed)), ("Variable", total_variable, fmt(total_variable)), ("Savings", total_sav, fmt(total_sav)), ("Left over", max(0, surplus), fmt(surplus))])
+        else:
+            ui.rows(["No budget entered for this month."])
+        goals = p.get("goal_list", [])
+        if goals:
+            ui.section("Goals")
+            ui.bars([(g.get("name", "Goal"), min(100, num(g.get("saved")) / num(g.get("target")) * 100) if num(g.get("target")) else 0,
+                      f"{min(100, num(g.get('saved')) / num(g.get('target')) * 100) if num(g.get('target')) else 0:.0f}%") for g in goals[:6]], scale=100)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2169,7 +1521,7 @@ def merge_template(old, new):
 
 
 def render_template_import_inner():
-    with st.expander("📥 Import from EQUITEX Finance Template (.xlsx)", expanded=not st.session_state.get("fa_profile")):
+    with st.expander("Import from EQUITEX Finance Template (.xlsx)", expanded=not st.session_state.get("fa_profile")):
         st.markdown("""<div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
             Fill in the EQUITEX Finance Template in Excel, then upload it here. Your monthly budgets and
             added assets are kept.
@@ -2187,7 +1539,7 @@ def render_template_import_inner():
             for w in warns: st.error(w)
             return
         merged, replaced = merge_template(get_profile(), clean_profile(profile)[0])
-        for w in warns: st.caption(f"ℹ️ {w}")
+        for w in warns: st.caption(f"{w}")
         if replaced:
             st.warning("This will replace your current " + ", ".join(replaced) + " with the ones in the file.")
         if st.button("Import this template", key="fa_template_apply", type="primary"):
@@ -2197,65 +1549,3 @@ def render_template_import_inner():
                 notify("Template imported.", "success")
                 request_reload()                   # refresh every form with the new values
             st.rerun()
-
-
-def page_finance():
-    """Main entry point — called from FinAnalysis_Pro.py."""
-
-    if not st.session_state.get("fa_loaded"):
-        fa_load()
-
-    p = get_profile()
-
-    # ── Header ────────────────────────────────────────────────
-    hcol1, hcol2 = st.columns([3,2])
-    with hcol1:
-        st.markdown("""<div style="padding:8px 0 10px;">
-            <div style="font-family:'Fraunces',serif;font-size:28px;font-weight:600;color:var(--text-primary);">
-                💼 Finance Advisor</div>
-            <div style="font-family:var(--font-mono,DM Mono,monospace);font-size:10px;color:var(--text-muted);margin-top:2px;">
-                PERSONAL WEALTH INTELLIGENCE · POWERED BY EQUITEX PRO</div>
-        </div>""", unsafe_allow_html=True)
-    with hcol2:
-        if p.get("self_name"):
-            st.markdown(f"""<div style="background:var(--bg-card);border:1px solid var(--accent-green);
-                border-radius:8px;padding:8px 14px;margin-top:12px;font-size:11px;">
-                <span style="color:var(--accent-green);font-weight:600;">✅ {esc(p.get('self_name'))}</span>
-                {"  +  <span style='color:var(--accent-gold);font-weight:600;'>" + esc(p.get('spouse_name','')) + "</span>" if p.get('include_spouse') and p.get('spouse_name') else ""}
-                <span style="color:var(--text-muted);margin-left:8px;">— full backup available on the Dashboard</span>
-            </div>""", unsafe_allow_html=True)
-
-    # ── Import from Excel template ─────────────────────────────
-    with st.expander("📥 Import from Excel Template", expanded=not p.get("self_name")):
-        st.markdown(
-            '<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">'
-            'For a full backup/restore covering portfolios, wealth profile, and mutual funds together, '
-            'use the <b>💾 Backup & Restore</b> section on the Dashboard instead — that\'s the one place '
-            'that saves and restores everything at once.</div>',
-            unsafe_allow_html=True
-        )
-        render_template_import_inner()
-
-    # ── Main tabs ─────────────────────────────────────────────
-    tabs = st.tabs([
-        "🏠 Overview",
-        "👨‍👩‍👧 Family Dashboard",
-        "👤 Profile & Income",
-        "📊 Monthly Budget",
-        "🏦 Assets",
-        "💳 Liabilities",
-        "🎯 Goals",
-        "📈 Projections",
-        "🤖 AI Advisor",
-    ])
-
-    with tabs[0]: render_overview_section()
-    with tabs[1]: render_family_dashboard()
-    with tabs[2]: render_profile_section()
-    with tabs[3]: render_budget_section()
-    with tabs[4]: render_assets_section()
-    with tabs[5]: render_liabilities_section()
-    with tabs[6]: render_goals_section()
-    with tabs[7]: render_projections_section()
-    with tabs[8]: render_ai_advisor_section()
-

@@ -67,3 +67,17 @@
 
 ## Tests
 `pip install pytest && python -m pytest tests` (no network or database needed)
+
+---
+
+# Release: new interface
+
+- New dark analyst workspace. All styling now lives in `equitex_ui.py`; the three older layers of CSS are gone.
+- Only the open tab is computed, and chart controls redraw only the chart, so clicks respond much faster. Portfolio analysis runs four stocks at a time.
+- Holdings, funds, loans, assets and peers are sortable, searchable tables. Amounts use Indian grouping (₹12,34,567).
+- Dashboard: net worth by asset class, last session's change, and a "Needs attention" list.
+- "Refresh prices" on the Dashboard and each portfolio; prices show their date.
+- "Hide amounts" is in the sidebar on every page. Backup, restore and delete moved to Settings.
+- Editing funds, assets and loans happens in one form under each table. "Quick edit" on Wealth was removed (use Profile and Liabilities).
+
+Upload `equitex_ui.py` with the other files, and replace `.streamlit/config.toml`.

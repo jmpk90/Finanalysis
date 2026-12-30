@@ -709,11 +709,11 @@ def render_liabilities_section():
         top = max(loans, key=lambda l: num(l.get("rate")))
         ui.kpis([("Outstanding", ui.money(sum(num(l.get("outstanding")) for l in loans)), "", ""), ("Monthly EMI", ui.money(sum(num(l.get("emi")) for l in loans)), "", ""),
                  ("Highest rate", ui.pct(num(top.get("rate")), False), f"{top.get('name', 'Loan')}: usually the first to prepay", "")])
-    rows = ui.edit_table([{"Loan": l.get("name") or l.get("type"), "Type": l.get("type", "Other"), _OWN: names.get(l.get("owner", "self"), names["self"]),
-                           "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")), "Rate %": num(l.get("rate")), "Months left": num(l.get("months")), "_id": i}
+    rows = ui.edit_table([{"Loan": l.get("name") or l.get("type"), "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")), "Rate %": num(l.get("rate")), "Months left": num(l.get("months")),
+                           _OWN: names.get(l.get("owner", "self"), names["self"]), "Type": l.get("type", "Other"), "_id": i}
                           for i, l in enumerate(loans)],
-                         {"Loan": ui.col_text(width="medium"), "Type": ui.col_pick(LOAN_TYPES), _OWN: ui.col_pick(list(names.values())), "Outstanding": ui.col_money(),
-                          "EMI": ui.col_money(), "Rate %": ui.col_num(step=.05), "Months left": ui.col_num(step=1)}, key="loans",
+                         {"Loan": ui.col_text(width="small"), "Outstanding": ui.col_money(), "EMI": ui.col_money(), "Rate %": ui.col_num(step=.05), "Months left": ui.col_num(step=1),
+                          _OWN: ui.col_pick(list(names.values())), "Type": ui.col_pick(LOAN_TYPES)}, key="loans",
                          view_kinds={"Outstanding": "money", "EMI": "money", "Rate %": "pct", "Months left": "int"})
     short = [l.get("name", "Loan") for l in loans if loan_balance(l, 10**4) > max(1000, num(l.get("outstanding")) * .02)]
     if short:
@@ -838,7 +838,7 @@ def render_projections_section():
     ys = [0] + [y for y in years_list if y <= horizon]
     path = {0: cur_net, **{y: nw_data[y]["net"] for y in years_list}}
     fig = go.Figure(go.Scatter(x=ys, y=[path[y] / 1e5 for y in ys], mode="lines+markers", line=dict(color=ui.SERIES[0], width=2), marker=dict(size=8),
-                               fill="tozeroy", fillcolor="rgba(57,135,229,.10)", hovertemplate="₹%{y:,.1f} L<extra></extra>"))
+                               fill="tozeroy", fillcolor="rgba(31,111,214,.10)", hovertemplate="₹%{y:,.1f} L<extra></extra>"))
     fig.update_yaxes(title_text="₹ lakh", showticklabels=not ui.hidden()); fig.update_xaxes(tickvals=ys, ticktext=["Now"] + [f"{y} yr" for y in ys[1:]], range=[-.15, horizon * 1.03])
     if ui.hidden(): fig.update_traces(hoverinfo="skip", hovertemplate=None)
     left, right = st.columns([1.6, 1])

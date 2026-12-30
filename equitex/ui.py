@@ -10,25 +10,26 @@ import streamlit as st
 
 from equitex.core import inr, inr_short, num
 
-BG, PANEL, RAISED, LINE = "#0F1318", "#151A21", "#1C232C", "#28313C"
-TEXT, SOFT, MUTED = "#E8ECF1", "#AAB5C1", "#8894A2"
-ACCENT, UP, DOWN, WARN = "#5B9DF5", "#3DBB8A", "#EC6A70", "#DDA63F"
+BG, PANEL, RAISED, LINE = "#F5F7FA", "#FFFFFF", "#EDF1F6", "#DDE3EA"
+TEXT, SOFT, MUTED = "#14213A", "#3F4C5F", "#5F6B7A"
+ACCENT, UP, DOWN, WARN = "#1F5EDC", "#0B7A4B", "#C4323B", "#8F5B00"
+ACCENT_DARK, TINT = "#174BB3", "#E8F0FE"          # pressed button, selected menu item
 # Categorical series, fixed order (validated for colour-blind separation on PANEL).
-SERIES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9", "#008300")
+SERIES = ("#1f6fd6", "#e0602a", "#0f9d78", "#c08000", "#d1508a", "#5b46b8", "#3f8f1f")
 MASK = "••••••"
 
 # Same values as .streamlit/config.toml. Enforced from code as well: that folder is hidden,
-# so it is easily missed when uploading, and an older light theme there would clash.
+# so it is easily missed when uploading, and an older dark theme there would clash.
 _THEME = {
-    "base": "dark", "primaryColor": ACCENT, "backgroundColor": BG, "secondaryBackgroundColor": RAISED,
+    "base": "light", "primaryColor": ACCENT, "backgroundColor": PANEL, "secondaryBackgroundColor": RAISED,
     "textColor": TEXT, "borderColor": LINE, "baseRadius": "6px", "baseFontSize": 14, "showWidgetBorder": True,
     "font": "IBM Plex Sans:https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap",
-    "headingFont": "IBM Plex Sans", "dataframeHeaderBackgroundColor": PANEL, "dataframeBorderColor": LINE,
+    "headingFont": "IBM Plex Sans", "dataframeHeaderBackgroundColor": BG, "dataframeBorderColor": LINE,
     "greenColor": UP, "redColor": DOWN, "linkColor": ACCENT,
 }
 
 
-_SIDEBAR = {"backgroundColor": "#0B0E12", "secondaryBackgroundColor": RAISED, "textColor": TEXT, "primaryColor": ACCENT, "borderColor": LINE}
+_SIDEBAR = {"backgroundColor": PANEL, "secondaryBackgroundColor": RAISED, "textColor": TEXT, "primaryColor": ACCENT, "borderColor": LINE}
 
 
 def ensure_theme():
@@ -51,7 +52,7 @@ def ensure_theme():
 _CSS = f"""<style>
 :root {{
   --bg-primary:{BG}; --bg-card:{PANEL}; --bg-secondary:{RAISED}; --bg-input:{RAISED}; --bg-card-hover:{RAISED};
-  --border:{LINE}; --border-bright:#3A4552;
+  --border:{LINE}; --border-bright:#B8C3D0;
   --text-primary:{TEXT}; --text-secondary:{SOFT}; --text-muted:{MUTED};
   --accent-blue:{ACCENT}; --accent-green:{UP}; --accent-red:{DOWN}; --accent-amber:{WARN};
   --accent-gold:{TEXT}; --accent-cyan:{TEXT}; --accent-purple:{TEXT};
@@ -61,28 +62,28 @@ _CSS = f"""<style>
 [data-testid="stHeader"] {{ background:transparent; height:2.2rem; }}
 #MainMenu, footer, [data-testid="stMainMenu"], [data-testid="stAppDeployButton"], [data-testid="stToolbarActions"] {{ display:none !important; }}
 [data-testid="stMain"] [data-testid="stVerticalBlock"] {{ gap:.85rem; }}
-.stApp {{ font-variant-numeric:tabular-nums; }}
+.stApp {{ font-variant-numeric:tabular-nums; background:{BG}; }}
 [data-testid="stMarkdownContainer"]:has(> div, > * > div) {{ margin-bottom:0 !important; }}
 /* tabs built by ui.tabs() draw their content below, so their own empty panel takes no room */
 [role="tabpanel"]:not(:has([data-testid="stElementContainer"])) {{ display:none; }}
 /* no grey-out while a click is processed; the thin bar at the top shows activity */
 [data-stale="true"] {{ opacity:1 !important; transition:none !important; }}
 /* sidebar */
-[data-testid="stSidebar"] {{ background:#0B0E12; border-right:1px solid {LINE}; }}
+[data-testid="stSidebar"] {{ background:{PANEL}; border-right:1px solid {LINE}; }}
 [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {{ gap:.35rem; }}
 .eq-brand {{ display:flex; align-items:center; gap:10px; padding:0 6px 18px; font-size:15px; font-weight:600; letter-spacing:.02em; color:{TEXT}; }}
 .st-key-main_nav, .st-key-main_nav [data-testid="stRadio"], .st-key-main_nav [role="radiogroup"], .st-key-main_nav [role="radiogroup"] > div {{ width:100%; }}
 .st-key-main_nav [role="radiogroup"] {{ gap:2px; }}
 .st-key-main_nav [role="radiogroup"] label {{ width:100%; padding:7px 10px; border-radius:6px; margin:0; cursor:pointer; }}
 .st-key-main_nav [data-testid="stRadioOption"] > div > div:not([data-testid]) {{ display:none; }}
-.st-key-main_nav [role="radiogroup"] label:hover {{ background:{PANEL}; }}
-.st-key-main_nav [data-selected="true"] label {{ background:{RAISED} !important; }}
+.st-key-main_nav [role="radiogroup"] label:hover {{ background:{BG}; }}
+.st-key-main_nav [data-selected="true"] label {{ background:{TINT} !important; }}
 .st-key-main_nav [role="radiogroup"] p {{ color:{SOFT}; font-size:14px; }}
-.st-key-main_nav [data-selected="true"] p {{ color:{TEXT}; font-weight:500; }}
+.st-key-main_nav [data-selected="true"] p {{ color:{ACCENT}; font-weight:600; }}
 .st-key-main_nav [role="radiogroup"] label:has(input:focus-visible) {{ outline:2px solid {ACCENT}; }}
 .eq-sb-label {{ font-size:12px; color:{MUTED}; padding:18px 10px 4px; }}
 [class*="st-key-pfnav_"] button {{ justify-content:flex-start; padding:5px 10px; min-height:32px; width:100%; }}
-[class*="st-key-pfnav_"] button:hover {{ background:{PANEL}; }}
+[class*="st-key-pfnav_"] button:hover {{ background:{BG}; }}
 .eq-user {{ font-size:13px; color:{SOFT}; padding:16px 10px 4px; border-top:1px solid {LINE}; margin-top:14px; }}
 /* headings */
 .eq-ph {{ display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }}
@@ -91,10 +92,10 @@ _CSS = f"""<style>
 .eq-sec {{ display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-top:10px; }}
 .eq-sec b {{ font-size:15px; font-weight:600; color:{TEXT}; }} .eq-sec span {{ font-size:12px; color:{MUTED}; }}
 /* panels */
-.eq-panel, .t-card, .mf-card {{ background:{PANEL}; border:1px solid {LINE}; border-radius:8px; padding:16px 18px; }}
+.eq-panel, .t-card, .mf-card {{ background:{PANEL}; border:1px solid {LINE}; border-radius:8px; padding:16px 18px; box-shadow:0 1px 2px rgba(20,33,58,.05); }}
 [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"], [data-testid="stExpander"] details {{ background:{PANEL}; border-color:{LINE} !important; border-radius:8px; }}
 /* figure strip */
-.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{PANEL}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
+.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{PANEL}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; box-shadow:0 1px 2px rgba(20,33,58,.05); }}
 .eq-kpi {{ background:{PANEL}; box-shadow:0 0 0 1px {LINE}; padding:13px 16px 14px; min-width:0; }}
 .eq-kpi .l {{ font-size:12px; color:{MUTED}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
 .eq-kpi .v {{ font-size:20px; font-weight:600; color:{TEXT}; margin-top:4px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
@@ -117,20 +118,23 @@ _CSS = f"""<style>
 .eq-row {{ display:flex; gap:12px; align-items:baseline; padding:9px 0; border-bottom:1px solid {LINE}; font-size:13px; color:{SOFT}; }}
 .eq-row:last-child {{ border-bottom:0; }} .eq-row b {{ color:{TEXT}; font-weight:500; }}
 .eq-tag {{ display:inline-block; font-size:12px; font-weight:600; padding:2px 9px; border-radius:4px; background:{RAISED}; color:{SOFT}; }}
-.eq-tag.up {{ background:rgba(61,187,138,.14); }} .eq-tag.down {{ background:rgba(236,106,112,.14); }} .eq-tag.warn {{ background:rgba(221,166,63,.14); }}
+.eq-tag.up {{ background:rgba(11,122,75,.10); }} .eq-tag.down {{ background:rgba(196,50,59,.09); }} .eq-tag.warn {{ background:rgba(192,128,0,.13); }}
 .info-block, .warn-block, .ok-block, .danger-block {{ background:{PANEL}; border:1px solid {LINE}; border-radius:6px; padding:10px 14px; font-size:13px; color:{SOFT}; line-height:1.55; }}
-.warn-block b, .info-block b {{ color:{TEXT}; }} .danger-block {{ border-color:rgba(236,106,112,.45); }} .warn-block {{ border-color:rgba(221,166,63,.4); }}
+.warn-block b, .info-block b {{ color:{TEXT}; }} .danger-block {{ border-color:rgba(196,50,59,.4); }} .warn-block {{ border-color:rgba(192,128,0,.45); }}
 .eq-empty {{ text-align:center; padding:56px 20px; color:{SOFT}; font-size:14px; }} .eq-empty b {{ display:block; color:{TEXT}; font-size:16px; font-weight:600; margin-bottom:6px; }}
 /* widgets: config.toml does the colours, this only tightens */
 .stButton button, .stDownloadButton button, [data-testid="stPopover"] button, [data-testid="stFormSubmitButton"] button {{ min-height:36px; padding:.3rem .8rem; }}
 .stButton button p, .stDownloadButton button p, [data-testid="stPopover"] button p {{ font-size:13px; font-weight:500; white-space:nowrap; }}
-.stApp button[kind^="primary"]:not(:disabled) {{ color:#08111F !important; font-weight:600; }} .stApp button[kind^="primary"]:not(:disabled) * {{ color:#08111F !important; }}
+.stApp button[kind^="primary"]:not(:disabled) {{ color:#FFFFFF !important; font-weight:600; }} .stApp button[kind^="primary"]:not(:disabled) * {{ color:#FFFFFF !important; }}
 .stApp button:disabled, .stApp button:disabled * {{ color:{MUTED} !important; }} .stApp button:disabled {{ background:{RAISED} !important; border-color:{LINE} !important; }}
+[data-testid="stTextInputRootElement"], [data-testid="stNumberInputContainer"], [data-testid="stNumberInputContainer"] button:not(:hover), [data-testid="stSelectbox"] [role="group"],
+[data-testid="stTextArea"] [data-baseweb="textarea"], [data-testid="stTextArea"] textarea {{ background:{PANEL} !important; }}
+[data-testid="stFileUploaderDropzone"] {{ background:{PANEL} !important; border:1.5px dashed #B8C3D0 !important; }}
 [data-testid="stWidgetLabel"] p {{ font-size:13px; color:{SOFT}; }}
 [data-testid="stTabs"] [role="tab"] p {{ font-size:14px; }}
 [data-testid="stCaptionContainer"] {{ opacity:1 !important; }} [data-testid="stCaptionContainer"] p {{ color:{MUTED}; font-size:13px; }}
 [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] * {{ color:{TEXT} !important; }}
-.stApp button[kind^="primary"]:hover:not(:disabled) {{ background:#7DB2F8 !important; border-color:#7DB2F8 !important; }}
+.stApp button[kind^="primary"]:hover:not(:disabled) {{ background:{ACCENT_DARK} !important; border-color:{ACCENT_DARK} !important; }}
 @media (max-width:760px) {{
   .block-container {{ padding:2.6rem 1rem 3rem !important; }} .eq-hero {{ grid-template-columns:1fr; gap:20px; padding:18px; }}
   .eq-hero .v {{ font-size:31px; }} .eq-kpi .v {{ font-size:17px; }} .eq-kpis {{ grid-template-columns:repeat(2,1fr); }}
@@ -139,7 +143,7 @@ _CSS = f"""<style>
 </style>"""
 
 LOGO = (f'<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="6" fill="{ACCENT}"/>'
-        '<path d="M6.5 18.5v-5M11 18.5V10M15.5 18.5v-6M20 18.5V7" stroke="#08111F" stroke-width="2.4" stroke-linecap="round"/></svg>')
+        '<path d="M6.5 18.5v-5M11 18.5V10M15.5 18.5v-6M20 18.5V7" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/></svg>')
 
 
 def inject():
@@ -284,10 +288,10 @@ def plot(fig, height=320, key=None, legend=True, right=12):
         height=height, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", colorway=SERIES,
         font=dict(family="IBM Plex Sans, sans-serif", size=12, color=SOFT), title=None, bargap=.35,
         margin=dict(l=8, r=right, t=30 if legend else 8, b=28), showlegend=legend, hovermode="x unified",
-        hoverlabel=dict(bgcolor=RAISED, bordercolor=LINE, font=dict(color=TEXT, size=12)),
+        hoverlabel=dict(bgcolor=PANEL, bordercolor=LINE, font=dict(color=TEXT, size=12)),
         legend=dict(orientation="h", y=1.02, yanchor="bottom", x=0, bgcolor="rgba(0,0,0,0)", font=dict(size=12)))
     fig.update_xaxes(showgrid=False, zeroline=False, linecolor=LINE, tickfont=dict(color=MUTED), title=None)
-    fig.update_yaxes(gridcolor="rgba(136,148,162,.13)", zeroline=False, tickfont=dict(color=MUTED), automargin=True)
+    fig.update_yaxes(gridcolor="rgba(95,107,122,.16)", zeroline=False, tickfont=dict(color=MUTED), automargin=True)
     st.plotly_chart(fig, width="stretch", theme=None, key=key, config={"displayModeBar": False})
 
 
@@ -309,16 +313,39 @@ def format_downloads(kinds, key):
 
 
 # ── Editing in the table ──────────────────────────────────────────
+def show_amounts():
+    st.session_state.values_hidden = False
+
+
+def grouped(v):
+    """1234567.5 → 12,34,567.5 (what an amount cell shows)"""
+    if v is None or v == "" or pd.isna(v):
+        return None
+    whole, _, frac = f"{abs(num(v)):.4f}".partition(".")
+    frac = frac.rstrip("0")
+    return ("-" if num(v) < 0 else "") + inr(int(whole))[1:] + (f".{frac}" if frac else "")
+
+
+def _amount_cell(c):
+    return st.column_config.TextColumn(c["label"], width=c["width"], help=c["help"], disabled=c["disabled"], required=c["required"],
+                                       alignment="right", validate=r"^\s*₹?\s*[0-9][0-9,]*(\.[0-9]*)?\s*$|^\s*$")
+
+
 def edit_table(rows, columns, key, can_add=True, view_kinds=None, dirty=False, save_label="Save changes"):
     """A table the user types into. Returns the new rows when Save is pressed, else None.
 
     rows: dicts; "_id" (hidden) says which stored item a row is, None for added rows.
     columns: {name: column_config}. Deleting: tick a row, then the bin icon."""
     names = [*columns, "_id"]
-    if hidden():
-        table([{k: r.get(k) for k in columns} for r in rows], view_kinds or {}, key=f"{key}_view")
-        st.caption("Turn off Hide amounts in the menu to edit.")
+    if hidden() and "money" in (view_kinds or {}).values():
+        table([{k: r.get(k) for k in columns} for r in rows], view_kinds, key=f"{key}_view")
+        a, b = st.columns([1.6, 4], vertical_alignment="center")
+        a.button("Show amounts and edit", icon=":material/edit:", key=f"show_{key}", type="primary", width="stretch", on_click=show_amounts)
+        b.caption("Amounts are hidden, so this table can't be changed yet.")
         return None
+    # A number cell silently refuses "41,500", so amounts are text cells that accept commas and ₹.
+    amounts = [n for n, c in columns.items() if (c or {}).get("type_config", {}).get("type") == "number" and not c["type_config"].get("step")]
+    columns = {n: _amount_cell(c) if n in amounts else c for n, c in columns.items()}
     ver = st.session_state.setdefault(f"_ver_{key}", 0)
     df = pd.DataFrame(rows, columns=names)
     for n, conf in columns.items():
@@ -326,11 +353,19 @@ def edit_table(rows, columns, key, can_add=True, view_kinds=None, dirty=False, s
         df[n] = (pd.to_numeric(df[n], errors="coerce").astype(float) if kind == "number" else
                  pd.to_datetime(df[n], errors="coerce") if kind == "date" else df[n].astype(object))
     df["_id"] = df["_id"].astype(object)
+    exact = {(n, r["_id"]): r.get(n) for r in rows if r.get("_id") is not None for n in amounts}
+    for n in amounts:
+        df[n] = pd.Series([grouped(r.get(n)) for r in rows], index=df.index, dtype=object)
     out = st.data_editor(df, column_config={**columns, "_id": None}, num_rows="fixed" if can_add is None else "dynamic" if can_add else "delete", hide_index=True,
                          width="stretch", key=f"{key}_{ver}", row_height=36, placeholder="",
                          height=36 * (min(len(df), 18) + (2 if can_add else 1)) + 2)
-    clean = lambda d: [{k: None if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)) else v for k, v in r.items()}
-                       for r in d.to_dict("records")]
+    def clean(d):
+        out = [{k: None if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)) else v for k, v in r.items()} for r in d.to_dict("records")]
+        for r in out:
+            for n in amounts:
+                was = exact.get((n, r["_id"]))          # untouched cells keep every decimal
+                r[n] = None if r[n] in (None, "") else float(was) if was is not None and r[n] == grouped(was) else num(r[n])
+        return out
     after = clean(out)
     if after == clean(df) and not dirty:
         st.caption("Click a cell to change it." if can_add is None else "Click a cell to change it. " + ("Use the empty last row to add. " if can_add else "") + "Tick a row to delete it.")

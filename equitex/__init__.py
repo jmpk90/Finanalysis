@@ -3,17 +3,17 @@ import hashlib
 import pathlib
 
 # 1.XYZ: X = major change, Y = minor change, Z = small fix
-VERSION = "1.201"
+VERSION = "1.300"
 RELEASED = "30 Dec 2026"
 # Fingerprint of every file in this release, written by tests/build.py
 FILES = {
-    "app.py": "609afda772cd",
+    "app.py": "7d8f3e991141",
     "core.py": "ad2d8e058adf",
-    "finance.py": "838176217acf",
+    "finance.py": "43f17762b500",
     "funds.py": "6b8052b030cc",
     "market.py": "a16dee7c9ef2",
     "store.py": "d3c1053454f4",
-    "ui.py": "df5bcfc1de63",
+    "ui.py": "ff54912bc831",
     "upload.py": "ac090da5dcc3",
 }
 

@@ -2053,6 +2053,9 @@ def page_dashboard():
             ui.section("Loans")
             ui.table([{"Loan": l.get("name") or l.get("type"), "In whose name": names.get(l.get("owner") or "self", ""), "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")), "Months left": num(l.get("months")) or None}
                       for l in loans], {"Outstanding": "money", "EMI": "money", "Months left": "int"}, key="dash_loans")
+            if st.button("Edit loans", icon=":material/edit:", key="dash_edit_loans", on_click=ui.show_amounts):
+                st.session_state._w_tab = "Loans"
+                ui.go_to("Wealth"); st.rerun()
     with right:
         people, names = wealth_by_owner(profile, nw["assets"]), all_owner_names(profile)
         if len(people) > 1:

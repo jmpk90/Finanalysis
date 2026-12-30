@@ -1454,11 +1454,10 @@ def generate_excel_report(results):
 # ─────────────────────────────────────────────
 NAV_LABELS = [
     ":material/space_dashboard: Dashboard",
-    ":material/candlestick_chart: Stocks",
-    ":material/donut_small: Mutual funds",
+    ":material/candlestick_chart: Portfolio",
     ":material/account_balance: Wealth",
     ":material/receipt_long: Budget",
-    ":material/forum: AI Advisor",
+    ":material/forum: Advisor",
     ":material/upload_file: Upload",
     ":material/settings: Settings",
 ]
@@ -1467,8 +1466,8 @@ NAV_LABELS = [
 def _open_portfolio(i):
     st.session_state.active_portfolio_idx = i
     st.session_state.show_add_portfolio = False
-    st.session_state._pf_tab = "My stocks"
-    ui.go_to("Stocks")
+    st.session_state._pf_tab = "Stocks"
+    ui.go_to("Portfolio")
 
 def render_navbar():
     from equitex.store import current_profile_name, sign_out
@@ -1493,6 +1492,7 @@ def render_navbar():
         if st.button("Log out", icon=":material/logout:", key="logout_btn", width="stretch"):
             sign_out()
             st.rerun()
+        ui.version_note()
     return page
 
 # ─────────────────────────────────────────────
@@ -1532,13 +1532,15 @@ def import_stocks(rows, broker, pf_idx=None):
     few = lambda xs: ", ".join(xs[:5]) + (f" and {len(xs) - 5} more" if len(xs) > 5 else "")
     return (f"{broker} in {pf['name']}: {done['added']} added, {done['updated']} updated"
             + (f", {len(done['removed'])} removed because they are no longer in the file ({few(done['removed'])})" if done["removed"] else "") + "."
-            + (f" No broker is recorded for {few(done['unknown'])}: check them with Edit on the Stocks page." if done["unknown"] else ""))
+            + (f" No broker is recorded for {few(done['unknown'])}: check them with Edit on the Portfolio page." if done["unknown"] else ""))
 
 def render_add_portfolio_modal():
     ui.page_header("Add portfolio", "Only needed to keep stocks apart, for example long term and trading")
     c1, c2 = st.columns(2)
     name = c1.text_input("Portfolio name", placeholder="Long term", key="new_pf_name")
-    holder = c2.text_input("Whose is it? (optional)", placeholder="Asha", key="new_pf_holder")
+    from equitex.finance import all_owner_names, get_profile
+    names = all_owner_names(get_profile())
+    owner = c2.selectbox("Belongs to", list(names), format_func=names.get, key="new_pf_owner", help="Add family members in Wealth, Profile")
     a, b, _ = st.columns([1, 1, 3])
     if b.button("Cancel", key="cancel_add_pf", width="stretch"):
         st.session_state.show_add_portfolio = False
@@ -1549,7 +1551,7 @@ def render_add_portfolio_modal():
             st.error("Give the portfolio a name."); return
         if len(portfolios) >= MAX_PORTFOLIOS:
             st.error(f"You already have {MAX_PORTFOLIOS} portfolios. Delete one first."); return
-        portfolios.append({"name": name.strip(), "holder": holder.strip(), "color": portfolio_color(len(portfolios)), "stocks": [], "results": [], "analyzed": False, "pnl_pct": 0})
+        portfolios.append({"name": name.strip(), "owner": owner, "holder": "" if owner == "self" else names[owner], "color": portfolio_color(len(portfolios)), "stocks": [], "results": [], "analyzed": False, "pnl_pct": 0})
         _open_portfolio(len(portfolios) - 1)
         if save_portfolios():
             notify(f"{name.strip()} created. Upload a holdings file, or add stocks with Edit.", "success")
@@ -1602,7 +1604,9 @@ def apply_stock_rows(old, rows):
 def render_stock_editor(pf, pf_idx):
     c1, c2 = st.columns(2)
     name = c1.text_input("Portfolio name", value=pf["name"], key=f"pf_name_{pf_idx}")
-    holder = c2.text_input("Whose is it?", value=pf.get("holder", ""), key=f"pf_holder_{pf_idx}")
+    from equitex.finance import all_owner_names, get_profile, portfolio_owner
+    names, now = all_owner_names(get_profile()), portfolio_owner(get_profile(), pf)
+    owner = c2.selectbox("Belongs to", list(names), index=list(names).index(now), format_func=names.get, key=f"pf_owner_{pf_idx}", help="Add family members in Wealth, Profile")
     stocks = pf["stocks"]
     flagged = any(s.get("ticker_check") for s in stocks)
     if flagged:
@@ -1614,12 +1618,12 @@ def render_stock_editor(pf, pf_idx):
     key = f"stocks_{pf_idx}"
     rows = ui.edit_table([{"Company": s["name"], "Ticker": s["ticker"], "Broker": s.get("broker") or None, "Qty": num(s["qty"]), "Avg cost": num(s["buy_price"]),
                            "Check ticker": bool(s.get("ticker_check")), "_id": i} for i, s in enumerate(stocks)], columns, key=key,
-                         view_kinds={"Qty": "qty", "Avg cost": "money"}, dirty=name != pf["name"] or holder != pf.get("holder", ""))
+                         view_kinds={"Qty": "qty", "Avg cost": "money"}, dirty=name != pf["name"] or owner != now)
     if rows is not None:
         new, problem = apply_stock_rows(stocks, rows)
         if problem or not name.strip():
             st.error(problem or "Give the portfolio a name."); return
-        pf.update(name=name.strip(), holder=holder.strip(), stocks=new, results=[], analyzed=False)
+        pf.update(name=name.strip(), owner=owner, holder="" if owner == "self" else names[owner], stocks=new, results=[], analyzed=False)
         refresh_current_values([s for s in new if not has_price(s)])
         if save_portfolios():
             ui.edited(key); st.session_state[f"edit_pf_{pf_idx}"] = False
@@ -1645,20 +1649,23 @@ def render_stock_editor(pf, pf_idx):
             st.session_state[f"edit_pf_{pf_idx}"] = False
             save_portfolios(); st.rerun()
 
+def _owner_label(pf):
+    from equitex.finance import all_owner_names, get_profile, portfolio_owner
+    p = get_profile()
+    return all_owner_names(p)[portfolio_owner(p, pf)]
+
 def render_portfolio_tab(pf, pf_idx):
-    stocks, results = pf.get("stocks", []), pf.get("results", [])
+    stocks = pf.get("stocks", [])
     editing = f"edit_pf_{pf_idx}"
 
-    head, b1, b2, b3, b4 = st.columns([3.4, 1.1, 1, 1.4, 1.2], vertical_alignment="center")
+    head, b1, b2, b3 = st.columns([4, 1.1, 1, 1.4], vertical_alignment="center")
     with head:
-        ui.page_header(pf["name"], " · ".join(x for x in (pf.get("holder", "").strip(), f"{len(stocks)} stocks", prices_as_of(stocks)) if x))
+        ui.page_header(pf["name"], " · ".join(x for x in (f"Belongs to {_owner_label(pf)}", f"{len(stocks)} stocks", prices_as_of(stocks)) if x))
     with b1: ui.upload_button(f"import_stocks_{pf_idx}")
     b2.button("Done" if st.session_state.get(editing) else "Edit", icon=":material/edit:", key=f"edit_btn_{pf_idx}", width="stretch",
               on_click=lambda: st.session_state.update({editing: not st.session_state.get(editing)}))
     with b3:
         refresh_prices_button(stocks, f"refresh_{pf_idx}")
-    analyze = b4.button("Analyze", icon=":material/query_stats:", key=f"analyze_{pf_idx}", type="primary", width="stretch", disabled=not stocks,
-                        help="Scores each stock on trend, fundamentals, ownership, peers and price history")
 
     if st.session_state.get(editing):
         render_stock_editor(pf, pf_idx)
@@ -1666,9 +1673,6 @@ def render_portfolio_tab(pf, pf_idx):
     if not stocks:
         ui.empty("This portfolio is empty", "Upload a holdings file, or add stocks one by one with Edit.")
         return
-    if analyze:
-        run_analysis(pf)
-
     brokers = sorted({s.get("broker") or "No broker" for s in stocks})
     shown = stocks
     if len(brokers) > 1:
@@ -1683,15 +1687,11 @@ def render_portfolio_tab(pf, pf_idx):
     doubtful = sum(1 for s in shown if s.get("ticker_check"))
     if doubtful:
         st.warning(f"{doubtful} ticker{'s need' if doubtful > 1 else ' needs'} checking. Open Edit to confirm.")
-    rows = holding_rows([{**pf, "stocks": shown}])
+    rows = holding_rows([{**pf, "stocks": shown, "results": []}])
     if not st.toggle("All columns", key=f"all_cols_{pf_idx}"):
-        keep = ("Company", "Broker", "Qty", "Avg cost", "Price", "Value", "P&L", "P&L %", "Score", "Signal")
+        keep = ("Company", "Broker", "Qty", "Avg cost", "Price", "Value", "P&L", "P&L %")
         rows = [{k: r[k] for k in keep if k in r} for r in rows]
     ui.table(rows, HOLDING_KINDS, key=f"holdings_{pf_idx}")
-    if st.toggle("Compare with Nifty 50", key=f"nifty_{pf_idx}"):
-        render_nifty(shown)
-    if results:
-        render_portfolio_results(results, pf, pf_idx)
 
 def render_nifty(stocks):
     from equitex.market import basket_vs_nifty
@@ -1754,7 +1754,7 @@ def open_in_analyzer(r):
     st.session_state.az_ticker = r["ticker"]
     st.session_state.az_result = {**r, "company_name": r["name"], "commentary": generate_commentary(
         r["info"], r["df"], r["tech_s"], r["fund_s"], r["score_100"], r["cagr"], r["bp"], r["sent_label"])}
-    st.session_state._pf_tab = "Research"
+    st.session_state._adv_view = "Any stock"
 
 def render_portfolio_results(results, pf, pf_idx):
     good = [r for r in results if not r.get("error")]
@@ -2000,74 +2000,75 @@ def _report_levels(R, price):
 # ═══════════════════════════════════════════════════════════════════
 def page_dashboard():
     from equitex.core import ASSET_GROUPS, asset_group
-    from equitex.finance import _budget_summary, current_funds, current_month_key, get_month_budget, get_profile, maturity_text, net_worth_summary, record_net_worth, upcoming_maturities
-    portfolios = st.session_state.get("portfolios", [])
-    stocks = [s for pf in portfolios for s in pf.get("stocks", [])]
+    from equitex.finance import (_budget_summary, all_owner_names, current_funds, current_month_key, get_month_budget, get_profile, maturity_text,
+                                 net_worth_summary, record_net_worth, upcoming_maturities, wealth_by_owner)
+    stocks = [s for pf in st.session_state.get("portfolios", []) for s in pf.get("stocks", [])]
     profile = get_profile()
     nw, funds = net_worth_summary(profile), current_funds(profile)
+    loans = profile.get("loan_list", [])
 
-    head, btn = st.columns([5, 1.2], vertical_alignment="center")
+    head, up, btn = st.columns([4, 1, 1.3], vertical_alignment="center")
     with head: ui.page_header("Dashboard", f"{datetime.now():%d %B %Y} · {prices_as_of(stocks)}")
+    with up: ui.upload_button("dash_upload")
     with btn: refresh_prices_button(stocks, "refresh_all")
 
-    groups = dict.fromkeys(ASSET_GROUPS, 0.0)
-    for a in nw["assets"]:
-        groups[asset_group(a.get("type"))] += num(a.get("value"))
+    groups = {g: [a for a in nw["assets"] if asset_group(a.get("type")) == g] for g in ASSET_GROUPS}
+    value = {g: sum(num(a.get("value")) for a in rows) for g, rows in groups.items()}
     ui.hero("Family net worth", ui.short(nw["net"]), f"Assets {ui.short(nw['gross'])} · Loans {ui.short(nw['loans'])}",
-            [(g, v, ui.SERIES[i]) for i, (g, v) in enumerate(groups.items()) if v > 0])
+            [(g, v, ui.SERIES[i]) for i, (g, v) in enumerate(value.items()) if v > 0])
+    if not nw["gross"] and not loans:
+        ui.empty("Nothing here yet", "Upload your files to start: stocks, mutual funds, FDs and RDs.")
+        return
 
-    if nw["gross"]:
+    # one tile for everything owned, always in the same order
+    ui.section("What you have")
+    day, day_pct = day_change(stocks)
+    tiles = []
+    for g in ASSET_GROUPS:
+        rows, v = groups[g], value[g]
+        known = [a for a in rows if num(a.get("invested")) and a.get("type") not in ("EPF", "NPS", "PPF")]
+        gain = sum(num(a["value"]) - num(a["invested"]) for a in known)
+        cost = sum(num(a["invested"]) for a in known)
+        note = ("Not added yet" if not v else f"{ui.short(gain, True)} ({ui.pct(gain / cost * 100)})" if cost else f"{max(1, round(v / nw['gross'] * 100))}% of what you own" if v / nw["gross"] >= .005 else "Under 1% of what you own")
+        tiles.append((g, ui.short(v) if v else "—", note, "" if not v else "sub-" + ui.tone(gain) if cost and gain else ""))
+    tiles.append(("Loans", ui.short(nw["loans"]) if loans else "—", f"EMI {ui.short(sum(num(l.get('emi')) for l in loans))} a month" if loans else "None", ""))
+    ui.kpis(tiles)
+    if day is not None:
+        st.caption(f"Stocks moved {ui.money(day, True)} ({ui.pct(day_pct)}) in the last session.")
+    unpriced_note(sum(1 for s in stocks if not has_price(s)))
+
+    left, right = st.columns([1.5, 1])
+    with left:
         history = record_net_worth(nw["net"])
         ui.section("Net worth over time", "Recorded each day you open the app" if len(history) > 1 else "")
         if len(history) > 1:
             fig = go.Figure(go.Scatter(x=[d for d, _ in history], y=[v / 1e5 for _, v in history], mode="lines+markers" if len(history) < 15 else "lines",
                                        line=dict(color=ui.SERIES[0], width=2), hovertemplate=None if ui.hidden() else "₹%{y:,.2f} L<extra></extra>", hoverinfo="skip" if ui.hidden() else None))
             fig.update_yaxes(title_text="₹ lakh", showticklabels=not ui.hidden()); fig.update_xaxes(type="date", tickformat="%d %b", nticks=8)
-            ui.plot(fig, height=220, legend=False, key="nw_chart")
+            ui.plot(fig, height=240, legend=False, key="nw_chart")
         else:
             st.caption("Recording started today. The chart appears tomorrow and grows each day you open the app.")
-
-    inv, val, pnl, pnl_pct, unpriced = portfolio_totals(stocks)
-    day, day_pct = day_change(stocks)
-    mf_inv = sum(num(f.get("invested")) for f in funds)
-    income, spent, saved, surplus, _, _ = _budget_summary(get_month_budget(current_month_key()))
-    ui.kpis([
-        ("Stocks", ui.short(val), f"Invested {ui.short(inv)}", ""),
-        ("Stock P&L", ui.short(pnl, True), f"{ui.pct(pnl_pct)} overall", ui.tone(pnl)),
-        ("Last session", ui.short(day, True) if day is not None else "—", ui.pct(day_pct) if day is not None else "Refresh prices to see this", ui.tone(day)),
-        ("Mutual funds", ui.short(nw["mf"]), f"{ui.pct((nw['mf'] / mf_inv - 1) * 100)} on cost" if mf_inv else "None added", ""),
-        ("Monthly SIP", ui.short(sum(num(f.get("sip")) for f in funds)), "", ""),
-        ("Left this month", ui.short(surplus) if income else "—", f"Income {ui.short(income)}" if income else "No budget entered", ui.tone(surplus) if surplus < 0 else ""),
-    ])
-    unpriced_note(unpriced)
-
-    left, right = st.columns([2.3, 1])
-    with left:
-        ui.section("Holdings", f"{len(stocks)} stocks in {len(portfolios)} portfolio{'s' if len(portfolios) != 1 else ''}")
-        if stocks:
-            keep = ("Company", "Portfolio", "Broker", "Price", "Day", "Value", "Weight", "P&L", "P&L %")      # full detail is on the Stocks page
-            ui.table([{k: r[k] for k in keep if k in r} for r in holding_rows(portfolios, len(portfolios) > 1)], HOLDING_KINDS, key="dash_holdings", max_rows=12)
-        else:
-            ui.empty("No stocks yet", "Upload your broker's holdings file to start.")
-            ui.upload_button("dash_add", type="primary")
+        if loans:
+            names = all_owner_names(profile)
+            ui.section("Loans")
+            ui.table([{"Loan": l.get("name") or l.get("type"), "In whose name": names.get(l.get("owner") or "self", ""), "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")), "Months left": num(l.get("months")) or None}
+                      for l in loans], {"Outstanding": "money", "EMI": "money", "Months left": "int"}, key="dash_loans")
     with right:
+        people, names = wealth_by_owner(profile, nw["assets"]), all_owner_names(profile)
+        if len(people) > 1:
+            ui.section("Whose wealth it is", "After loans")
+            ui.bars([(n, max(0, sum(g.values()) - owes), ui.short(sum(g.values()) - owes), ui.owner_color(names, o)) for o, n, g, owes in people])
         ui.section("Needs attention")
-        notes = [f"<span><b>{_esc(n)}</b> {maturity_text(d)}, {ui.short(v)}</span>" for d, n, v in upcoming_maturities(profile)[:4]]
-        for s_ in stocks:
-            w = holding_value(s_) / val * 100 if val else 0
-            if w > 20 and len(stocks) > 1: notes.append(f"<span><b>{_esc(s_['name'])}</b> is {w:.0f}% of your stocks</span>")
+        income, spent, saved, surplus, _, _ = _budget_summary(get_month_budget(current_month_key()))
+        notes = [f"<span><b>{_esc(n)}</b> {maturity_text(d)}{', ' + ui.short(v) if v else ''}</span>" for d, n, v in upcoming_maturities(profile)[:5]]
         doubtful = sum(1 for s_ in stocks if s_.get("ticker_check"))
-        if doubtful: notes.append(f"<span><b>{doubtful} ticker{'s' if doubtful > 1 else ''}</b> to confirm: open Stocks, then Edit</span>")
-        emi = sum(num(l.get("emi")) for l in profile.get("loan_list", []))
+        if doubtful: notes.append(f"<span><b>{doubtful} ticker{'s' if doubtful > 1 else ''}</b> to confirm: open Portfolio, then Edit</span>")
+        emi = sum(num(l.get("emi")) for l in loans)
         if income and emi / income > .4: notes.append(f"<span><b>EMIs</b> take {emi / income * 100:.0f}% of this month's income</span>")
         if income and surplus < 0: notes.append("<span><b>This month's budget</b> is more than your income</span>")
         regular = [f for f in funds if "regular" in str(f.get("name", "")).lower()]
         if regular: notes.append(f"<span><b>{len(regular)} regular-plan fund{'s' if len(regular) > 1 else ''}</b> worth {ui.short(sum(fund_value(f) for f in regular))}. Regular plans include a distributor commission; direct plans don't</span>")
-        if not profile.get("self_name"): notes.append("<span><b>Your profile</b> isn't filled in yet. See Wealth, Profile</span>")
         ui.rows(notes[:8] or ["Nothing right now."])
-        if len(portfolios) > 1:
-            ui.section("Portfolios")
-            ui.table([{"Portfolio": pf["name"], "Value": t[1], "P&L %": t[3]} for pf in portfolios for t in (portfolio_totals(pf["stocks"]),)], {"Value": "money", "P&L %": "change"}, key="pf_table")
         if income:
             ui.section("This month")
             ui.bars([("Spent", spent, ui.short(spent)), ("Saved", saved, ui.short(saved)), ("Left", max(0, surplus), ui.short(surplus))], scale=income)
@@ -2119,43 +2120,31 @@ def page_settings():
 # PAGE: PORTFOLIO — Stocks + MF in one place
 # ═══════════════════════════════════════════════════════════════════
 def page_portfolio():
+    """What you hold, and nothing else. Analysis lives on the Advisor page."""
     if "_pf_tab" in st.session_state:
         st.session_state.pf_tabs = st.session_state.pop("_pf_tab")
-    t = ui.tabs(["My stocks", "Research"], "pf_tabs")
+    t = ui.tabs(["Stocks", "Mutual funds"], "pf_tabs")
     if t[0].open: page_overview()
-    if t[1].open: page_analyzer()
+    if t[1].open:
+        if _MF_AVAILABLE: page_mf_portfolio()
+        else: st.error("The Mutual funds module could not be loaded. Please contact the app owner.")
 
 
 # ═══════════════════════════════════════════════════════════════════
 # PAGE: WEALTH — Assets, EPF, NPS, Gold, Property, FDs, Loans, Goals, Projections
 # ═══════════════════════════════════════════════════════════════════
 def page_wealth():
-    """Wealth: Overview, Profile, Assets, Liabilities, Goals, Projections."""
-    from equitex.finance import (
-        get_profile, render_overview_section, render_profile_section,
-        render_assets_section, render_deposits_section, render_liabilities_section,
-        render_goals_section, render_projections_section
-    )
-
-    p = get_profile()
-
-    eyebrow = "Family"
-    if p.get("self_name"):
-        eyebrow = str(p.get('self_name'))
-        if p.get("include_spouse") and p.get("spouse_name"):
-            eyebrow += f" + {p.get('spouse_name')}"
-    ui.page_header("Wealth", eyebrow if p.get("self_name") else "")
-
-    t = ui.tabs(["Overview", "Assets", "Deposits", "Loans", "Future", "Profile"], "w_tabs")
-    if t[0].open: render_overview_section()
-    if t[1].open: render_assets_section()
-    if t[2].open: render_deposits_section()
-    if t[3].open: render_liabilities_section()
-    if t[4].open:
-        render_goals_section()
-        render_projections_section()
-    if t[5].open:
-        render_profile_section()
+    from equitex.finance import (render_assets_section, render_deposits_section, render_liabilities_section, render_overview_section,
+                                 render_profile_section)
+    ui.page_header("Wealth", "What the family owns and owes, and who it belongs to")
+    if "_w_tab" in st.session_state:
+        st.session_state.w_tabs = st.session_state.pop("_w_tab")
+    t = ui.tabs(["Profile", "Overview", "Assets", "FD & RD", "Loans"], "w_tabs")
+    if t[0].open: render_profile_section()
+    if t[1].open: render_overview_section()
+    if t[2].open: render_assets_section()
+    if t[3].open: render_deposits_section()
+    if t[4].open: render_liabilities_section()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2177,9 +2166,43 @@ def page_budget_tab():
 # ═══════════════════════════════════════════════════════════════════
 # PAGE: AI ADVISOR — analyse stocks, MF, wealth, or all
 # ═══════════════════════════════════════════════════════════════════
-def page_ai_advisor():
-    """AI advisor with context selector — stocks, MF, wealth, or full picture."""
-    ui.page_header("AI Advisor", "Llama 3.3 through Groq, using only the data you choose")
+def page_advisor():
+    """Everything that analyses, plans or answers questions."""
+    from equitex.finance import render_goals_section, render_projections_section
+    ui.page_header("Advisor", "Analyse, plan and ask")
+    t = ui.tabs(["Ask AI", "Stocks", "Mutual funds", "Goals", "Projections"], "adv_tabs")
+    if t[0].open: _advise_ask()
+    if t[1].open: _advise_stocks()
+    if t[2].open:
+        from equitex.funds import advise_funds
+        advise_funds()
+    if t[3].open: render_goals_section()
+    if t[4].open: render_projections_section()
+
+def _advise_stocks():
+    if "_adv_view" in st.session_state:
+        st.session_state.adv_view = st.session_state.pop("_adv_view")
+    view = st.segmented_control("Look at", ["My stocks", "Any stock"], default="My stocks", key="adv_view", label_visibility="collapsed") or "My stocks"
+    if view == "Any stock":
+        page_analyzer(); return
+    pfs = [pf for pf in st.session_state.get("portfolios", []) if pf.get("stocks")]
+    if not pfs:
+        ui.empty("No stocks yet", "Upload your holdings first, or choose Any stock to look one up."); return
+    a, b, _ = st.columns([2, 1.2, 3], vertical_alignment="bottom")
+    i = a.selectbox("Portfolio", range(len(pfs)), format_func=lambda k: pfs[k]["name"], key="adv_pf") if len(pfs) > 1 else 0
+    pf, results = pfs[i], pfs[i].get("results", [])
+    if b.button("Analyze again" if results else "Analyze", icon=":material/query_stats:", key="analyze", type="primary", width="stretch"):
+        run_analysis(pf)
+    if results:
+        rows = holding_rows([pf])
+        ui.table([{k: r.get(k) for k in ("Company", "Broker", "Value", "Weight", "P&L %", "Score", "Signal", "P/E", "ROE", "Yield")} for r in rows], HOLDING_KINDS, key="adv_table")
+        render_portfolio_results(results, pf, i)
+    else:
+        st.caption("Analyze scores each stock on trend, fundamentals, ownership, peers and price history. Allow a few seconds per stock.")
+    if st.toggle("Compare with Nifty 50", key="adv_nifty"):
+        render_nifty(pf["stocks"])
+
+def _advise_ask():
 
     # ── Context selector ──────────────────────────────────────
     context_opts = {
@@ -2211,6 +2234,7 @@ def _strip_for_storage(portfolios):
         safe.append({
             "name":     pf.get("name", "Portfolio"),
             "holder":   pf.get("holder", ""),
+            "owner":    pf.get("owner", ""),
             "color":    pf.get("color", "#4a9eff"),
             "stocks":   pf.get("stocks", []),
             "analyzed": False,
@@ -2302,14 +2326,8 @@ def main():
         if "Dashboard" in page:
             _safe_run(page_dashboard, "Dashboard")
 
-        elif "Stocks" in page:
-            _safe_run(page_portfolio, "Stocks")
-
-        elif "Mutual funds" in page:
-            if _MF_AVAILABLE:
-                _safe_run(page_mf_portfolio, "Mutual funds")
-            else:
-                st.error("The Mutual funds module could not be loaded. Please contact the app owner.")
+        elif "Portfolio" in page:
+            _safe_run(page_portfolio, "Portfolio")
 
         elif "Wealth" in page:
             if _FA_AVAILABLE:
@@ -2323,8 +2341,8 @@ def main():
             else:
                 st.error("The Finance module could not be loaded. Please contact the app owner.")
 
-        elif "AI Advisor" in page:
-            _safe_run(page_ai_advisor, "AI Advisor")
+        elif "Advisor" in page:
+            _safe_run(page_advisor, "Advisor")
 
         elif "Upload" in page:
             from equitex.upload import page_upload

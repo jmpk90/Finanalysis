@@ -14,7 +14,7 @@ BG, PANEL, RAISED, LINE = "#0F1318", "#151A21", "#1C232C", "#28313C"
 TEXT, SOFT, MUTED = "#E8ECF1", "#AAB5C1", "#8894A2"
 ACCENT, UP, DOWN, WARN = "#5B9DF5", "#3DBB8A", "#EC6A70", "#DDA63F"
 # Categorical series, fixed order (validated for colour-blind separation on PANEL).
-SERIES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9")
+SERIES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9", "#008300")
 MASK = "••••••"
 
 # Same values as .streamlit/config.toml. Enforced from code as well: that folder is hidden,
@@ -94,8 +94,8 @@ _CSS = f"""<style>
 .eq-panel, .t-card, .mf-card {{ background:{PANEL}; border:1px solid {LINE}; border-radius:8px; padding:16px 18px; }}
 [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"], [data-testid="stExpander"] details {{ background:{PANEL}; border-color:{LINE} !important; border-radius:8px; }}
 /* figure strip */
-.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{LINE}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
-.eq-kpi {{ background:{PANEL}; padding:13px 16px 14px; min-width:0; }}
+.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{PANEL}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
+.eq-kpi {{ background:{PANEL}; box-shadow:0 0 0 1px {LINE}; padding:13px 16px 14px; min-width:0; }}
 .eq-kpi .l {{ font-size:12px; color:{MUTED}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
 .eq-kpi .v {{ font-size:20px; font-weight:600; color:{TEXT}; margin-top:4px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
 .eq-kpi .s {{ font-size:12px; color:{SOFT}; margin-top:3px; }}
@@ -191,10 +191,10 @@ def section(title, note=""):
 
 
 def kpis(items):
-    """items: (label, value, sub, tone). Tone colours the value; '' leaves it neutral."""
+    """items: (label, value, sub, tone). Tone colours the value ('sub-up' colours only the line below it); '' leaves it neutral."""
     cells = "".join(
-        f'<div class="eq-kpi"><div class="l">{esc(l)}</div><div class="v {t}">{esc(v)}</div>'
-        + (f'<div class="s">{esc(s)}</div>' if s else "") + "</div>" for l, v, s, t in items)
+        f'<div class="eq-kpi"><div class="l">{esc(l)}</div><div class="v {"" if t.startswith("sub-") else t}">{esc(v)}</div>'
+        + (f'<div class="s {t[4:] if t.startswith("sub-") else ""}">{esc(s)}</div>' if s else "") + "</div>" for l, v, s, t in items)
     _md(f'<div class="eq-kpis">{cells}</div>')
 
 
@@ -326,14 +326,14 @@ def edit_table(rows, columns, key, can_add=True, view_kinds=None, dirty=False, s
         df[n] = (pd.to_numeric(df[n], errors="coerce").astype(float) if kind == "number" else
                  pd.to_datetime(df[n], errors="coerce") if kind == "date" else df[n].astype(object))
     df["_id"] = df["_id"].astype(object)
-    out = st.data_editor(df, column_config={**columns, "_id": None}, num_rows="dynamic" if can_add else "delete", hide_index=True,
+    out = st.data_editor(df, column_config={**columns, "_id": None}, num_rows="fixed" if can_add is None else "dynamic" if can_add else "delete", hide_index=True,
                          width="stretch", key=f"{key}_{ver}", row_height=36, placeholder="",
                          height=36 * (min(len(df), 18) + (2 if can_add else 1)) + 2)
     clean = lambda d: [{k: None if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)) else v for k, v in r.items()}
                        for r in d.to_dict("records")]
     after = clean(out)
     if after == clean(df) and not dirty:
-        st.caption("Click a cell to change it. " + ("Use the empty last row to add. " if can_add else "") + "Tick a row to delete it.")
+        st.caption("Click a cell to change it." if can_add is None else "Click a cell to change it. " + ("Use the empty last row to add. " if can_add else "") + "Tick a row to delete it.")
         return None
     a, b, _ = st.columns([1.2, 1, 4])
     if b.button("Undo", key=f"undo_{key}", width="stretch"):
@@ -366,3 +366,14 @@ def upload_button(key, label="Upload", type="secondary"):
 def md(text):
     """Plain text made safe for st.markdown."""
     return "".join("\\" + ch if ch in "\\`*_{}[]()#+-.!|:~<>$" else ch for ch in str(text))
+
+
+def version_note(center=False):
+    from equitex import RELEASED, VERSION, WRONG_FILES
+    st.markdown(f'<div style="font-size:12px;color:{MUTED};padding:8px 10px 0;{"text-align:center" if center else ""}">Version {VERSION} · {RELEASED}</div>', unsafe_allow_html=True)
+    if WRONG_FILES:
+        st.warning(f"Update not complete. These files are from another version: {', '.join(WRONG_FILES)}. Upload the whole equitex folder again and reboot.")
+
+
+def owner_color(names, key):
+    return SERIES[list(names).index(key) % len(SERIES)] if key in names else MUTED

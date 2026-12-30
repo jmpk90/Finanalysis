@@ -390,6 +390,8 @@ def render_login_gate():
                 else:
                     st.error(msg)
 
+        ui.version_note(center=True)
+
     return False
 
 

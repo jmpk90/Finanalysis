@@ -68,7 +68,7 @@ def all_funds(store: dict) -> list:
         for i, f in enumerate(acc.get("funds", [])):
             out.append({**f, "_account_id": acc_id, "_idx": i,
                         "_account_name": acc.get("name", acc_id),
-                        "_relation": acc.get("relation", "")})
+                        "_relation": acc.get("relation", ""), "_owner": acc.get("owner")})
     for i, f in enumerate(store.get("funds", [])):
         out.append({**f, "_account_id": "manual", "_idx": i,
                     "_account_name": "Manual", "_relation": "Self"})
@@ -979,15 +979,6 @@ def _funds_overview(store, accounts, funds):
     ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
              ("Gain", ui.money(cur - inv, True), ui.pct(abs_ret(inv, cur)), ui.tone(cur - inv)),
              ("Monthly SIP", ui.money(sum(num(f.get("sip")) for f in funds)), "", "")])
-    dated = [(f, fl) for f in funds for fl in (fund_flows(f)[0],) if fl]
-    if dated:
-        nifty = [(f, same_money_in_nifty(fl)) for f, fl in dated]
-        nifty = [(f, n) for f, n in nifty if n]
-        if nifty:
-            mine, theirs = sum(fund_value(f) for f, _ in nifty), sum(n for _, n in nifty)
-            ui.section("Compared with Nifty 50", "The same money on the same dates in the index, without dividends")
-            ui.kpis([("Your funds", ui.money(mine), f"{len(nifty)} of {len(funds)} funds have dates", ""), ("Same money in Nifty 50", ui.money(theirs), "", ""),
-                     ("Difference", ui.money(mine - theirs, True), "You are ahead" if mine >= theirs else "Nifty 50 is ahead", ui.tone(mine - theirs))])
     multi = len({f["_account_id"] for f in funds}) > 1
     rows = []
     for f, x in returns:
@@ -1240,86 +1231,94 @@ def page_mf_portfolio():
                 notify(f"{len(funds) - n} fund(s) couldn't be matched to a live NAV and keep their last known value.", "info")
             st.rerun()
 
-    t1, t2, t3 = ui.tabs(["My funds", "Fund details", "Add a fund"], "mf_tabs")
-
-    if t1.open:
-        if not funds:
-            ui.empty("No funds yet", "Upload your CAS statement, or add a fund by name.")
-        else:
-            _funds_overview(store, accounts, funds)
-
-    if t3.open:
+    if not funds:
+        ui.empty("No funds yet", "Upload your CAS statement, or add a fund by name below.")
+    else:
+        _funds_overview(store, accounts, funds)
+    with st.expander("Add one fund by name"):
         _add_fund_panel(store, accounts)
-        with st.expander("Family accounts"):
-            _accounts_panel(store, accounts)
+    with st.expander("Family accounts"):
+        _accounts_panel(store, accounts)
 
-    # ═════════════════════════════ ANALYZE ════════════════════
-    if t2.open:
-        if not funds:
-            st.info("Add funds first to see analysis.")
-            return
 
-        if accounts:
-            af_opts = {"All accounts": None}
-            for aid, acc in accounts.items():
-                af_opts[f"{acc.get('relation','')} — {acc.get('name','')}"] = aid
-            af_lbl = st.selectbox("Filter by account", list(af_opts.keys()), key="an_filter")
-            af_id  = af_opts[af_lbl]
-            filtered = [f for f in funds if af_id is None or f.get("_account_id") == af_id]
-        else:
-            filtered = funds
+def advise_funds():
+    """Advisor: how each fund is doing, and against the Nifty 50."""
+    store = get_store()
+    accounts, funds = get_accounts(store), all_funds(store)
+    if not funds:
+        ui.empty("No funds yet", "Upload your CAS statement first.")
+        return
+    dated = [(f, fl) for f in funds for fl in (fund_flows(f)[0],) if fl]
+    if dated:
+        nifty = [(f, same_money_in_nifty(fl)) for f, fl in dated]
+        nifty = [(f, n) for f, n in nifty if n]
+        if nifty:
+            mine, theirs = sum(fund_value(f) for f, _ in nifty), sum(n for _, n in nifty)
+            ui.section("Compared with Nifty 50", "The same money on the same dates in the index, without dividends")
+            ui.kpis([("Your funds", ui.money(mine), f"{len(nifty)} of {len(funds)} funds have dates", ""), ("Same money in Nifty 50", ui.money(theirs), "", ""),
+                     ("Difference", ui.money(mine - theirs, True), "You are ahead" if mine >= theirs else "Nifty 50 is ahead", ui.tone(mine - theirs))])
+    ui.section("Look at one fund")
+    if accounts:
+        af_opts = {"All accounts": None}
+        for aid, acc in accounts.items():
+            af_opts[f"{acc.get('relation','')} — {acc.get('name','')}"] = aid
+        af_lbl = st.selectbox("Filter by account", list(af_opts.keys()), key="an_filter")
+        af_id  = af_opts[af_lbl]
+        filtered = [f for f in funds if af_id is None or f.get("_account_id") == af_id]
+    else:
+        filtered = funds
 
-        if not filtered:
-            st.info("No funds in selected account.")
-            return
+    if not filtered:
+        st.info("No funds in selected account.")
+        return
 
-        idx = st.selectbox(
-            "Select fund",
-            range(len(filtered)),
-            format_func=lambda i: (
-                f"{filtered[i].get('name','')[:50]}"
-                + (f" — {filtered[i].get('_account_name','')}" if len(accounts) > 1 else "")
-            ),
-            key="an_sel"
-        )
-        f  = filtered[idx]
-        sc = f.get("scheme_code")
+    idx = st.selectbox(
+        "Select fund",
+        range(len(filtered)),
+        format_func=lambda i: (
+            f"{filtered[i].get('name','')[:50]}"
+            + (f" — {filtered[i].get('_account_name','')}" if len(accounts) > 1 else "")
+        ),
+        key="an_sel"
+    )
+    f  = filtered[idx]
+    sc = f.get("scheme_code")
 
-        history = []
-        if sc:
-            with st.spinner("Loading NAV history..."):
-                history = fetch_nav_history(sc)
+    history = []
+    if sc:
+        with st.spinner("Loading NAV history..."):
+            history = fetch_nav_history(sc)
 
-        inv  = f.get("invested", 0)
-        cur  = f.get("current_value", inv)
-        units= f.get("units", 0)
-        sip  = f.get("sip", 0)
-        ar   = abs_ret(inv, cur)
-        xi, xi_basis = fund_xirr(f)
-        n50 = same_money_in_nifty(fund_flows(f)[0])
-        ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
-                 ("Gain", ui.money(cur - inv, True), ui.pct(ar), ui.tone(cur - inv)),
-                 ("XIRR", ui.pct(xi) if xi is not None else "—", {"transactions": "From your transactions", "estimate": "Estimated from start date and SIP"}.get(xi_basis, "Add a start date to see this"), ui.tone(xi)),
-                 *([("Same money in Nifty 50", ui.money(n50), "Without dividends", "")] if n50 else []),
-                 ("Latest NAV", f"₹{num(f.get('latest_nav')):,.2f}", f"Your average {num(f.get('avg_nav')):,.2f}" if num(f.get("avg_nav")) else "", "")])
-        if history:
-            ui.section("NAV over the past year")
-            ui.kpis([(lbl, ui.pct(r) if r is not None else "—", "", ui.tone(r)) for lbl, r in
-                     ((l, nav_period_ret(history, d)) for l, d in (("1 week", 7), ("1 month", 30), ("3 months", 91), ("6 months", 182), ("1 year", 365)))])
-            import plotly.graph_objects as go
-            pts = sorted((to_date(h["date"]), num(h["nav"])) for h in history if to_date(h["date"]) and num(h["nav"]) > 0)
-            fig = go.Figure(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines", name="NAV", line=dict(color=ui.SERIES[0], width=2), hovertemplate="₹%{y:,.2f}<extra></extra>"))
-            if num(f.get("avg_nav")):
-                fig.add_hline(y=num(f["avg_nav"]), line=dict(color=ui.MUTED, width=1, dash="dot"), annotation_text="Your average cost", annotation_font=dict(color=ui.SOFT, size=11))
-            ui.plot(fig, height=300, legend=False, key="nav_chart")
-        else:
-            st.caption("NAV history isn't available for this fund.")
-        if sip > 0:
-            rate = min(15.0, max(6.0, xi if xi is not None else 10.0))     # keep long projections realistic
-            r = rate / 1200
-            ui.section("If you keep the SIP going", f"{fmt(sip)} a month at {rate:.1f}% a year, new contributions only")
-            ui.kpis([(f"{y} years", fmt(sip * ((1 + r) ** (y * 12) - 1) / r * (1 + r)), f"Paid in {fmt(sip * 12 * y)}", "") for y in (3, 5, 10, 15)])
-        st.caption("Past returns don't guarantee future performance.")
+    inv  = f.get("invested", 0)
+    cur  = f.get("current_value", inv)
+    units= f.get("units", 0)
+    sip  = f.get("sip", 0)
+    ar   = abs_ret(inv, cur)
+    xi, xi_basis = fund_xirr(f)
+    n50 = same_money_in_nifty(fund_flows(f)[0])
+    ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
+             ("Gain", ui.money(cur - inv, True), ui.pct(ar), ui.tone(cur - inv)),
+             ("XIRR", ui.pct(xi) if xi is not None else "—", {"transactions": "From your transactions", "estimate": "Estimated from start date and SIP"}.get(xi_basis, "Add a start date to see this"), ui.tone(xi)),
+             *([("Same money in Nifty 50", ui.money(n50), "Without dividends", "")] if n50 else []),
+             ("Latest NAV", f"₹{num(f.get('latest_nav')):,.2f}", f"Your average {num(f.get('avg_nav')):,.2f}" if num(f.get("avg_nav")) else "", "")])
+    if history:
+        ui.section("NAV over the past year")
+        ui.kpis([(lbl, ui.pct(r) if r is not None else "—", "", ui.tone(r)) for lbl, r in
+                 ((l, nav_period_ret(history, d)) for l, d in (("1 week", 7), ("1 month", 30), ("3 months", 91), ("6 months", 182), ("1 year", 365)))])
+        import plotly.graph_objects as go
+        pts = sorted((to_date(h["date"]), num(h["nav"])) for h in history if to_date(h["date"]) and num(h["nav"]) > 0)
+        fig = go.Figure(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines", name="NAV", line=dict(color=ui.SERIES[0], width=2), hovertemplate="₹%{y:,.2f}<extra></extra>"))
+        if num(f.get("avg_nav")):
+            fig.add_hline(y=num(f["avg_nav"]), line=dict(color=ui.MUTED, width=1, dash="dot"), annotation_text="Your average cost", annotation_font=dict(color=ui.SOFT, size=11))
+        ui.plot(fig, height=300, legend=False, key="nav_chart")
+    else:
+        st.caption("NAV history isn't available for this fund.")
+    if sip > 0:
+        rate = min(15.0, max(6.0, xi if xi is not None else 10.0))     # keep long projections realistic
+        r = rate / 1200
+        ui.section("If you keep the SIP going", f"{fmt(sip)} a month at {rate:.1f}% a year, new contributions only")
+        ui.kpis([(f"{y} years", fmt(sip * ((1 + r) ** (y * 12) - 1) / r * (1 + r)), f"Paid in {fmt(sip * 12 * y)}", "") for y in (3, 5, 10, 15)])
+    st.caption("Past returns don't guarantee future performance.")
 
 
 # ── Backwards-compat exports ──────────

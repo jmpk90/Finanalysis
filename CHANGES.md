@@ -135,3 +135,20 @@ mf_module.py, supabase_setup.sql, CHANGES.md (the last two are now in `docs`).
 - Compare your stocks and your funds with the Nifty 50.
 - Estimated gold price for gold in Assets.
 - An FD that only moved to another account name is recognised and not duplicated.
+
+---
+
+# Version 1.100
+
+- The version is shown on the login page and at the bottom of the menu. The app warns when some files are from another version.
+- Versions are 1.XYZ: X major change, Y minor change, Z small fix.
+
+---
+
+# Version 1.200
+
+- Dashboard shows everything you own by type (stocks, mutual funds, EPF/PPF/NPS, gold, property, FD & RD, cash & other) and loans. The list of stocks is gone from it.
+- Portfolio is one page with only Stocks and Mutual funds. No analysis or comparison there.
+- Wealth starts with Profile. Family members can be added, and every item has an owner: you by default, or anyone in the family. Overview shows whose wealth it is and lets you change owners in one table. Loans show whose name they are in.
+- Advisor holds everything that analyses or plans: Ask AI, stock analysis, fund analysis, Nifty 50 comparison, goals and projections.
+- Budget, Family now shows only who earns and who pays.

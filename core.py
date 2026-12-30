@@ -258,6 +258,8 @@ def clean_profile(v):
                 p[k] = {str(a): num(b) for a, b in p[k].items()}
             else:
                 problems.append(f"{k} is not an object"); p.pop(k)
+    if "members" in p:
+        p["members"] = [{**m, "name": str(m.get("name") or "").strip()} for m in _dicts(p["members"], "members", problems) if str(m.get("name") or "").strip()]
     if "nw_history" in p:
         h = p["nw_history"] if isinstance(p["nw_history"], dict) else {}
         p["nw_history"] = {str(d): num(v) for d, v in h.items() if to_date(d)}
@@ -325,15 +327,15 @@ def inr_short(v, signed=False):
     return inr(v, signed)
 
 
-ASSET_GROUPS = ("Stocks", "Mutual funds", "Retirement", "Gold", "Property", "Cash & other")
+ASSET_GROUPS = ("Stocks", "Mutual funds", "EPF, PPF, NPS", "Gold", "Property", "FD & RD", "Cash & other")
 
 
 def asset_group(asset_type):
     t = str(asset_type).lower()
-    for words, g in ((("stock",), 0), (("mutual",), 1), (("epf", "ppf", "nps"), 2), (("gold",), 3), (("real",), 4)):
+    for words, g in ((("stock",), 0), (("mutual",), 1), (("epf", "ppf", "nps"), 2), (("gold",), 3), (("real",), 4), (("fd", "deposit"), 5)):
         if any(w in t for w in words):
             return ASSET_GROUPS[g]
-    return ASSET_GROUPS[5]
+    return ASSET_GROUPS[6]
 
 
 # ── Downloadable import formats ───────────────────────────────────
@@ -471,10 +473,10 @@ def rd_values(r, today=None):
     at = lambda k, end: sum(_grow(m, r.get("rate"), add_months(start, i), end) for i in range(k))
     return {"paid": paid, "deposited": m * paid, "now": at(paid, min(today, matures)), "end": at(n, matures), "matures": matures}
 
-FD_COLUMNS = (("Account", "Needed. Your own group name, for example Personal", 18), ("Bank", "Needed", 20), ("Holder", "Optional. Whose FD it is", 14),
+FD_COLUMNS = (("Account", "Needed. Your own group name, for example Personal", 18), ("Bank", "Needed", 20), ("Holder", "Optional. Whose FD it is. Empty means you", 14),
               ("Amount", "Needed", 14), ("Rate %", "Interest rate a year. Without it no interest is counted", 10), ("Opened", "Needed. Day/month/year", 14),
               ("Matures", "Day/month/year. Needed for reminders", 14), ("In net worth", "Yes or No. Empty means Yes", 14), ("Note", "Optional. Never write FD or account numbers", 40))
-RD_COLUMNS = (("RD name", "Needed. For example Home loan", 24), ("Bank", "Optional", 20), ("Monthly amount", "Needed", 16), ("Rate %", "Interest rate a year", 10),
+RD_COLUMNS = (("RD name", "Needed. For example Home loan", 24), ("Bank", "Optional", 20), ("Holder", "Optional. Whose RD it is. Empty means you", 14), ("Monthly amount", "Needed", 16), ("Rate %", "Interest rate a year", 10),
               ("First month", "Needed. Date of the first instalment", 14), ("Months", "Needed. How many instalments in total", 10),
               ("Instalments paid", "Leave empty if none were missed: the app counts them", 18), ("In net worth", "Yes or No. Empty means Yes", 14), ("Note", "Optional", 40))
 
@@ -491,7 +493,7 @@ def deposits_workbook(fds=(), rds=(), lent=()):
     blank = lambda v: v if v not in (0, 0.0, "") else None
     data = {"FD": (FD_COLUMNS, [[f.get("account"), f.get("bank"), f.get("holder"), num(f.get("amount")), blank(num(f.get("rate"))), to_date(f.get("opened")), to_date(f.get("matures")),
                                  yes(f), f.get("note")] for f in fds]),
-            "RD": (RD_COLUMNS, [[r.get("name"), r.get("bank"), num(r.get("monthly")), blank(num(r.get("rate"))), to_date(r.get("start")), int(num(r.get("months"))),
+            "RD": (RD_COLUMNS, [[r.get("name"), r.get("bank"), r.get("holder"), num(r.get("monthly")), blank(num(r.get("rate"))), to_date(r.get("start")), int(num(r.get("months"))),
                                  r.get("paid"), yes(r), r.get("note")] for r in rds]),
             "Lent": (LENT_COLUMNS, [[str(x.get("name", "")).removeprefix("Lent to "), num(x.get("value")), to_date(x.get("date")), x.get("note")] for x in lent])}
     head, fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3A5F")
@@ -535,7 +537,7 @@ def clean_deposit(kind, r):
         if t("Date") and not date("Date"): return None, f"Date '{t('Date')}' isn't a date. Use day/month/year."
         return {"name": f"Lent to {t('Person')}", "type": "Money lent", "value": num(r.get("Amount")), "invested": 0, "monthly": 0, "owner": "self",
                 "date": date("Date").isoformat() if date("Date") else "", "note": t("Note")}, None
-    base = {"bank": t("Bank"), "rate": rate, "count": t("In net worth").lower() not in ("no", "n", "false"), "note": t("Note")}
+    base = {"bank": t("Bank"), "holder": t("Holder"), "rate": rate, "count": t("In net worth").lower() not in ("no", "n", "false"), "note": t("Note")}
     for k in ("Opened", "Matures", "First month"):
         if t(k) and k in r and not date(k): return None, f"{k} '{t(k)}' isn't a date. Use day/month/year."
     if kind == "FD":
@@ -544,7 +546,7 @@ def clean_deposit(kind, r):
         if not t("Bank"): return None, "the bank is missing."
         o, m = date("Opened"), date("Matures")
         if o and m and m <= o: return None, "the maturity date is before the opening date."
-        return {**base, "account": t("Account") or "Other", "holder": t("Holder"), "amount": num(r.get("Amount")), "opened": o.isoformat() if o else "", "matures": m.isoformat() if m else ""}, None
+        return {**base, "account": t("Account") or "Other", "amount": num(r.get("Amount")), "opened": o.isoformat() if o else "", "matures": m.isoformat() if m else ""}, None
     if not num(r.get("Monthly amount")) and not t("RD name"): return None, None
     if num(r.get("Monthly amount")) <= 0: return None, "the monthly amount is missing."
     if not date("First month"): return None, "the first month is missing."
@@ -591,3 +593,56 @@ def merge_deposits(p, fds, rds):
 def merge_lent(registry, lent):
     names = {x["name"].lower() for x in lent}
     return [a for a in registry if not (a.get("type") == "Money lent" and str(a.get("name", "")).lower() in names)] + lent
+
+
+# ── Who owns what ─────────────────────────────────────────────────
+# An owner is stored as "self", "spouse", "joint", or a family member's own name.
+RELATIONS = ["Father", "Mother", "Son", "Daughter", "Brother", "Sister", "Other"]
+
+def owner_key(p, text, default="self"):
+    """The owner a typed name stands for. An unknown name is a new family member."""
+    t = str(text or "").strip()
+    low = t.lower()
+    if not t: return default
+    if low in ("self", "me", "myself", str(p.get("self_name") or "").strip().lower()): return "self"
+    if low in ("joint", "both"): return "joint"
+    if low == "spouse" or p.get("include_spouse") and low == str(p.get("spouse_name") or "").strip().lower(): return "spouse"
+    return next((m["name"] for m in p.get("members", []) if m.get("name", "").lower() == low), t)
+
+def deposit_owner(p, d):
+    return owner_key(p, d.get("holder"), d.get("owner") or "self")
+
+def account_owner(p, name, relation="", saved=None):
+    """Owner of a mutual fund account: what was chosen, else its relation, else its name."""
+    if saved: return saved
+    rel = str(relation or "").lower()
+    return "self" if rel == "self" or not str(name or "").strip() else "spouse" if rel == "spouse" and p.get("include_spouse") else owner_key(p, name)
+
+def owner_names(p, extra=()):
+    """{owner: name to show}. You first, joint last, and anyone who already owns something."""
+    out = {"self": p.get("self_name") or "Me"}
+    if p.get("include_spouse"):
+        out["spouse"] = p.get("spouse_name") or "Spouse"
+    for m in p.get("members", []):
+        if m.get("name"): out.setdefault(m["name"], m["name"])
+    used = [deposit_owner(p, d) for k in ("fd_list", "rd_list") for d in p.get(k, [])] + [x.get("owner") for k in ("gold_list", "re_list", "asset_registry", "loan_list") for x in p.get(k, [])]
+    for o in [*used, p.get("epf_owner"), p.get("nps_owner"), *extra]:
+        if o and o != "joint": out.setdefault(o, "Spouse" if o == "spouse" else o)
+    out["joint"] = "Joint"
+    seen = {}
+    for k, v in out.items():                       # two people can't share one label in a pick list
+        out[k] = f"{v} ({k})" if v.lower() in seen else v
+        seen[out[k].lower()] = k
+    return out
+
+def rename_owner(p, old, new):
+    """The profile with a family member's name changed everywhere."""
+    def swap(x):
+        x = dict(x)
+        if x.get("owner") == old: x["owner"] = new
+        if str(x.get("holder") or "").lower() == old.lower(): x["holder"] = new
+        return x
+    out = {**p, **{k: [swap(x) for x in p[k]] for k in ("fd_list", "rd_list", "gold_list", "re_list", "asset_registry", "loan_list") if k in p}}
+    for k in ("epf_owner", "nps_owner"):
+        if p.get(k) == old: out[k] = new
+    return out

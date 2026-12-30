@@ -390,6 +390,8 @@ def render_login_gate():
                 else:
                     st.error(msg)
 
+        ui.version_note(center=True)
+
     return False
 
 
@@ -473,7 +475,7 @@ class _Conflict(Exception):
     pass
 
 
-def _table_save(table, value):
+def _table_save(table, value, quiet=False):
     """True only if the value is now stored."""
     uid = st.session_state.get("_sb_user_id")
     if not uid:
@@ -509,35 +511,38 @@ def _table_save(table, value):
         return True
     except _Conflict:
         _log.warning("Save conflict on table %s", table)
+        if quiet:                                  # nothing the user did is lost: just catch up
+            request_reload()
+            return False
         notify("This data was changed in another tab or device, so your last change was not saved. "
                "The latest version has been loaded — please make the change again.")
         request_reload()
         return False
     except Exception:
         _log.error("Save failed for table %s", table, exc_info=True)
-        notify("Could not save your last change. Please check your connection and try again.")
+        if not quiet: notify("Could not save your last change. Please check your connection and try again.")
         return False
 
 
 def get_portfolios():
     return _table_get("portfolios", [])
 
-def save_portfolios(portfolios):
-    return _table_save("portfolios", portfolios)
+def save_portfolios(portfolios, quiet=False):
+    return _table_save("portfolios", portfolios, quiet)
 
 
 def get_finance_profile():
     return _table_get("profiles", {})
 
-def save_finance_profile(profile):
-    return _table_save("profiles", profile)
+def save_finance_profile(profile, quiet=False):
+    return _table_save("profiles", profile, quiet)
 
 
 def get_mf_store():
     return _table_get("mf_store", {})
 
-def save_mf_store(store):
-    return _table_save("mf_store", store)
+def save_mf_store(store, quiet=False):
+    return _table_save("mf_store", store, quiet)
 
 
 def delete_all_data():

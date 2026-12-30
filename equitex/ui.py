@@ -14,7 +14,7 @@ BG, PANEL, RAISED, LINE = "#0F1318", "#151A21", "#1C232C", "#28313C"
 TEXT, SOFT, MUTED = "#E8ECF1", "#AAB5C1", "#8894A2"
 ACCENT, UP, DOWN, WARN = "#5B9DF5", "#3DBB8A", "#EC6A70", "#DDA63F"
 # Categorical series, fixed order (validated for colour-blind separation on PANEL).
-SERIES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9")
+SERIES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9", "#008300")
 MASK = "••••••"
 
 # Same values as .streamlit/config.toml. Enforced from code as well: that folder is hidden,
@@ -94,8 +94,8 @@ _CSS = f"""<style>
 .eq-panel, .t-card, .mf-card {{ background:{PANEL}; border:1px solid {LINE}; border-radius:8px; padding:16px 18px; }}
 [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"], [data-testid="stExpander"] details {{ background:{PANEL}; border-color:{LINE} !important; border-radius:8px; }}
 /* figure strip */
-.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{LINE}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
-.eq-kpi {{ background:{PANEL}; padding:13px 16px 14px; min-width:0; }}
+.eq-kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); background:{PANEL}; gap:1px; border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
+.eq-kpi {{ background:{PANEL}; box-shadow:0 0 0 1px {LINE}; padding:13px 16px 14px; min-width:0; }}
 .eq-kpi .l {{ font-size:12px; color:{MUTED}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
 .eq-kpi .v {{ font-size:20px; font-weight:600; color:{TEXT}; margin-top:4px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
 .eq-kpi .s {{ font-size:12px; color:{SOFT}; margin-top:3px; }}
@@ -124,12 +124,13 @@ _CSS = f"""<style>
 /* widgets: config.toml does the colours, this only tightens */
 .stButton button, .stDownloadButton button, [data-testid="stPopover"] button, [data-testid="stFormSubmitButton"] button {{ min-height:36px; padding:.3rem .8rem; }}
 .stButton button p, .stDownloadButton button p, [data-testid="stPopover"] button p {{ font-size:13px; font-weight:500; white-space:nowrap; }}
-.stApp button[kind^="primary"] {{ color:#08111F !important; font-weight:600; }} .stApp button[kind^="primary"] * {{ color:#08111F !important; }}
+.stApp button[kind^="primary"]:not(:disabled) {{ color:#08111F !important; font-weight:600; }} .stApp button[kind^="primary"]:not(:disabled) * {{ color:#08111F !important; }}
+.stApp button:disabled, .stApp button:disabled * {{ color:{MUTED} !important; }} .stApp button:disabled {{ background:{RAISED} !important; border-color:{LINE} !important; }}
 [data-testid="stWidgetLabel"] p {{ font-size:13px; color:{SOFT}; }}
 [data-testid="stTabs"] [role="tab"] p {{ font-size:14px; }}
 [data-testid="stCaptionContainer"] {{ opacity:1 !important; }} [data-testid="stCaptionContainer"] p {{ color:{MUTED}; font-size:13px; }}
 [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] * {{ color:{TEXT} !important; }}
-.stApp button[kind^="primary"]:hover {{ background:#7DB2F8 !important; border-color:#7DB2F8 !important; }}
+.stApp button[kind^="primary"]:hover:not(:disabled) {{ background:#7DB2F8 !important; border-color:#7DB2F8 !important; }}
 @media (max-width:760px) {{
   .block-container {{ padding:2.6rem 1rem 3rem !important; }} .eq-hero {{ grid-template-columns:1fr; gap:20px; padding:18px; }}
   .eq-hero .v {{ font-size:31px; }} .eq-kpi .v {{ font-size:17px; }} .eq-kpis {{ grid-template-columns:repeat(2,1fr); }}
@@ -190,10 +191,10 @@ def section(title, note=""):
 
 
 def kpis(items):
-    """items: (label, value, sub, tone). Tone colours the value; '' leaves it neutral."""
+    """items: (label, value, sub, tone). Tone colours the value ('sub-up' colours only the line below it); '' leaves it neutral."""
     cells = "".join(
-        f'<div class="eq-kpi"><div class="l">{esc(l)}</div><div class="v {t}">{esc(v)}</div>'
-        + (f'<div class="s">{esc(s)}</div>' if s else "") + "</div>" for l, v, s, t in items)
+        f'<div class="eq-kpi"><div class="l">{esc(l)}</div><div class="v {"" if t.startswith("sub-") else t}">{esc(v)}</div>'
+        + (f'<div class="s {t[4:] if t.startswith("sub-") else ""}">{esc(s)}</div>' if s else "") + "</div>" for l, v, s, t in items)
     _md(f'<div class="eq-kpis">{cells}</div>')
 
 
@@ -274,7 +275,7 @@ def table(data, kinds, key=None, max_rows=16):
     first = df.columns[0] if len(df.columns) else None
     st.dataframe(s, hide_index=True, width="stretch", key=key, row_height=34,
                  height=34 * min(max(len(df), 1), max_rows) + 36, placeholder="—",
-                 column_config={first: st.column_config.Column(pinned=True, width="medium")} if first else None)
+                 column_config={first: st.column_config.Column(pinned=True, width="medium" if len(df.columns) > 3 else "small")} if first else None)
 
 
 # ── Charts ────────────────────────────────────────────────────────
@@ -297,12 +298,82 @@ def _format_file(kind):
     return format_workbook(kind)
 
 
-def format_downloads(kinds, key, note="Not sure how the file should look? Download the format."):
+def format_downloads(kinds, key):
     """One clearly named download per supported file, each with where to get the real one."""
     from equitex.core import IMPORT_FORMATS
-    st.caption(note)
-    for col, kind in zip(st.columns(max(3, len(kinds))), kinds):
+    for col, kind in zip(st.columns(max(4, len(kinds))), kinds):
         f = IMPORT_FORMATS[kind]
-        col.download_button(f"{f['label']} format", data=_format_file(kind), file_name=f["file"], key=f"fmt_{key}_{kind}",
+        col.download_button(f["label"], data=_format_file(kind), file_name=f["file"], key=f"fmt_{key}_{kind}",
                             icon=":material/download:", width="stretch", help=f["where"], on_click="ignore",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# ── Editing in the table ──────────────────────────────────────────
+def edit_table(rows, columns, key, can_add=True, view_kinds=None, dirty=False, save_label="Save changes"):
+    """A table the user types into. Returns the new rows when Save is pressed, else None.
+
+    rows: dicts; "_id" (hidden) says which stored item a row is, None for added rows.
+    columns: {name: column_config}. Deleting: tick a row, then the bin icon."""
+    names = [*columns, "_id"]
+    if hidden():
+        table([{k: r.get(k) for k in columns} for r in rows], view_kinds or {}, key=f"{key}_view")
+        st.caption("Turn off Hide amounts in the menu to edit.")
+        return None
+    ver = st.session_state.setdefault(f"_ver_{key}", 0)
+    df = pd.DataFrame(rows, columns=names)
+    for n, conf in columns.items():
+        kind = (conf or {}).get("type_config", {}).get("type")
+        df[n] = (pd.to_numeric(df[n], errors="coerce").astype(float) if kind == "number" else
+                 pd.to_datetime(df[n], errors="coerce") if kind == "date" else df[n].astype(object))
+    df["_id"] = df["_id"].astype(object)
+    out = st.data_editor(df, column_config={**columns, "_id": None}, num_rows="fixed" if can_add is None else "dynamic" if can_add else "delete", hide_index=True,
+                         width="stretch", key=f"{key}_{ver}", row_height=36, placeholder="",
+                         height=36 * (min(len(df), 18) + (2 if can_add else 1)) + 2)
+    clean = lambda d: [{k: None if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)) else v for k, v in r.items()}
+                       for r in d.to_dict("records")]
+    after = clean(out)
+    if after == clean(df) and not dirty:
+        st.caption("Click a cell to change it." if can_add is None else "Click a cell to change it. " + ("Use the empty last row to add. " if can_add else "") + "Tick a row to delete it.")
+        return None
+    a, b, _ = st.columns([1.2, 1, 4])
+    if b.button("Undo", key=f"undo_{key}", width="stretch"):
+        st.session_state[f"_ver_{key}"] = ver + 1
+        st.rerun()
+    return after if a.button(save_label, key=f"save_{key}", type="primary", width="stretch") else None
+
+
+def edited(key):
+    """Call after the rows were stored: starts the table afresh."""
+    st.session_state[f"_ver_{key}"] = st.session_state.get(f"_ver_{key}", 0) + 1
+
+
+def col_money(label=None, **k): return st.column_config.NumberColumn(label, min_value=0, format="localized", **k)
+def col_num(label=None, **k): return st.column_config.NumberColumn(label, min_value=0, **k)
+def col_text(label=None, **k): return st.column_config.TextColumn(label, **k)
+def col_pick(options, label=None, **k): return st.column_config.SelectboxColumn(label, options=options, **k)
+def col_date(label=None, **k): return st.column_config.DateColumn(label, format="DD/MM/YYYY", **k)
+
+
+def go_to(page):
+    """Switch page on the next run (the menu can't be changed once it is drawn)."""
+    st.session_state._nav_to = page
+
+def upload_button(key, label="Upload", type="secondary"):
+    if st.button(label, icon=":material/upload_file:", key=key, width="stretch", type=type):
+        go_to("Upload")
+        st.rerun()
+
+def md(text):
+    """Plain text made safe for st.markdown."""
+    return "".join("\\" + ch if ch in "\\`*_{}[]()#+-.!|:~<>$" else ch for ch in str(text))
+
+
+def version_note(center=False):
+    from equitex import RELEASED, VERSION, WRONG_FILES
+    st.markdown(f'<div style="font-size:12px;color:{MUTED};padding:8px 10px 0;{"text-align:center" if center else ""}">Version {VERSION} · {RELEASED}</div>', unsafe_allow_html=True)
+    if WRONG_FILES:
+        st.warning(f"Update not complete. These files are from another version: {', '.join(WRONG_FILES)}. Upload the whole equitex folder again and reboot.")
+
+
+def owner_color(names, key):
+    return SERIES[list(names).index(key) % len(SERIES)] if key in names else MUTED

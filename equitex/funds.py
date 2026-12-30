@@ -17,10 +17,11 @@ import requests
 import html as _html
 import logging
 
-from equitex.core import (clean_mf_store, fund_value, fund_words, fund_xirr,
+from equitex.core import (clean_mf_store, fund_value, fund_flows, fund_words, fund_xirr,
                           month_year_to_iso, num, plan_of, to_date)
 
 import equitex.ui as ui
+from equitex.market import same_money_in_nifty
 
 _log = logging.getLogger("equitex.mf")
 
@@ -52,10 +53,10 @@ def get_store() -> dict:
     st.session_state.mf_store = store
     return store
 
-def save_store(store: dict):
+def save_store(store: dict, quiet=False):
     st.session_state.mf_store = store
     from equitex.store import save_mf_store
-    return save_mf_store(store)
+    return save_mf_store(store, quiet)
 
 # ── Account helpers ───────────────────────────────────────────
 def get_accounts(store: dict) -> dict:
@@ -67,7 +68,7 @@ def all_funds(store: dict) -> list:
         for i, f in enumerate(acc.get("funds", [])):
             out.append({**f, "_account_id": acc_id, "_idx": i,
                         "_account_name": acc.get("name", acc_id),
-                        "_relation": acc.get("relation", "")})
+                        "_relation": acc.get("relation", ""), "_owner": acc.get("owner")})
     for i, f in enumerate(store.get("funds", [])):
         out.append({**f, "_account_id": "manual", "_idx": i,
                     "_account_name": "Manual", "_relation": "Self"})
@@ -947,6 +948,31 @@ def sync_to_finance(store: dict):
         _log.warning("MF → Finance sync skipped", exc_info=True)
 
 
+def apply_fund_rows(store, funds, rows):
+    """Write the edited table back into the store. Returns a problem, or None. Nothing is changed when there is a problem."""
+    kept, updates = set(), []
+    for r in rows:
+        f = funds[int(r["_id"])]
+        since = str(r.get("Since") or "").strip()
+        iso = month_year_to_iso(since)
+        if since and not iso:
+            return f"{f['name']}: write the start date as MM/YYYY, for example 04/2021."
+        units, inv = num(r.get("Units")), num(r.get("Invested"))
+        upd = {"name": str(r.get("Fund") or "").strip() or f["name"], "category": r.get("Category") or "Other", "invested": inv, "units": units,
+               "sip": num(r.get("Monthly SIP")), "since": since, "since_date": iso}
+        if units != num(f.get("units")) or inv != num(f.get("invested")):
+            upd["flows"] = []                  # statement transactions no longer match
+        if units != num(f.get("units")) and num(f.get("latest_nav")):
+            upd["current_value"] = round(units * num(f["latest_nav"]), 2)
+        kept.add((f["_account_id"], f["_idx"])); updates.append((f, upd))
+    for f, upd in updates:
+        fund_list(store, f["_account_id"])[f["_idx"]].update(upd)
+    for f in sorted(funds, key=lambda f: -f["_idx"]):
+        if (f["_account_id"], f["_idx"]) not in kept:
+            fund_list(store, f["_account_id"]).pop(f["_idx"])
+    return None
+
+
 def _funds_overview(store, accounts, funds):
     inv, cur = sum(num(f.get("invested")) for f in funds), sum(fund_value(f) for f in funds)
     returns = [(f, fund_xirr(f)[0]) for f in funds]
@@ -962,39 +988,25 @@ def _funds_overview(store, accounts, funds):
         row.update({"Category": f.get("category") or "Other", "Units": num(f.get("units")), "NAV": num(f.get("latest_nav")) or None, "NAV date": f.get("nav_date", ""),
                     "Invested": i, "Value": v, "Weight": v / (cur or 1) * 100, "Gain": v - i, "Gain %": abs_ret(i, v) if i else None, "XIRR": x, "SIP": num(f.get("sip")) or None})
         rows.append(row)
-    ui.table(sorted(rows, key=lambda r: -r["Value"]), {"Units": "qty", "NAV": "price", "Invested": "money", "Value": "money", "Weight": "pct",
-             "Gain": "gain", "Gain %": "change", "XIRR": "change", "SIP": "money"}, key="fund_table")
+    editing = st.toggle("Edit", key="edit_funds", help="Change SIP, start date, category or amounts, or delete a fund")
+    if editing:
+        new = ui.edit_table([{"Fund": f.get("name", ""), "Category": f.get("category") or "Other", "Invested": num(f.get("invested")), "Units": num(f.get("units")),
+                              "Monthly SIP": num(f.get("sip")) or None, "Since": f.get("since", ""), "Account": f["_account_name"], "_id": i} for i, f in enumerate(funds)],
+                            {"Fund": ui.col_text(width="large"), "Category": ui.col_pick(MF_CATEGORIES), "Invested": ui.col_money(), "Units": ui.col_num(format="%.3f"),
+                             "Monthly SIP": ui.col_money(), "Since": ui.col_text(help="MM/YYYY, for example 04/2021"), "Account": ui.col_text(disabled=True)},
+                            key="funds", can_add=False, view_kinds={"Invested": "money", "Units": "qty", "Monthly SIP": "money"})
+        if new is not None:
+            problem = apply_fund_rows(store, funds, new)
+            if problem:
+                st.error(problem)
+            else:
+                if save_store(store): ui.edited("funds")
+                sync_to_finance(store); st.rerun()
+    else:
+        ui.table(sorted(rows, key=lambda r: -r["Value"]), {"Units": "qty", "NAV": "price", "Invested": "money", "Value": "money", "Weight": "pct",
+                 "Gain": "gain", "Gain %": "change", "XIRR": "change", "SIP": "money"}, key="fund_table")
     if any(x is None for _, x in returns):
-        st.caption("XIRR needs a start date. Add one under Edit a fund.")
-
-    with st.expander("Edit a fund: SIP, start date, category, amounts"):
-        k = st.selectbox("Fund", range(len(funds)), key="ef_sel", format_func=lambda i: funds[i].get("name", "")
-                         + (f" · {funds[i]['folio']}" if funds[i].get("folio") else "") + (f" · {funds[i]['_account_name']}" if multi else ""))
-        f = funds[k]; acc_id, idx = f["_account_id"], f["_idx"]; key = f"ef_{acc_id}_{idx}_"
-        a, b, c = st.columns(3)
-        name  = a.text_input("Name", value=f.get("name", ""), key=key + "name")
-        sip   = b.number_input("Monthly SIP (₹)", value=num(f.get("sip")), min_value=0.0, step=500.0, key=key + "sip")
-        since = c.text_input("Invested since (MM/YYYY)", value=f.get("since", ""), key=key + "since")
-        a, b, c = st.columns(3)
-        cat   = a.selectbox("Category", MF_CATEGORIES, index=MF_CATEGORIES.index(f["category"]) if f.get("category") in MF_CATEGORIES else len(MF_CATEGORIES) - 1, key=key + "cat")
-        e_inv = b.number_input("Invested (₹)", value=num(f.get("invested")), min_value=0.0, step=100.0, key=key + "inv")
-        units = c.number_input("Units", value=num(f.get("units")), min_value=0.0, step=0.001, format="%.3f", key=key + "units")
-        s1, s2, _ = st.columns([1, 1, 4])
-        target = fund_list(store, acc_id)
-        if s1.button("Save", key=key + "save", type="primary", width="stretch"):
-            iso = month_year_to_iso(since)
-            if since.strip() and not iso:
-                st.error("Write the start date as MM/YYYY, for example 04/2021."); return
-            upd = {"name": name.strip() or f["name"], "sip": sip, "since": since, "since_date": iso, "category": cat, "invested": e_inv, "units": units}
-            if units != num(f.get("units")) or e_inv != num(f.get("invested")):
-                upd["flows"] = []              # statement transactions no longer match
-            if units != num(f.get("units")) and num(f.get("latest_nav")):
-                upd["current_value"] = round(units * num(f["latest_nav"]), 2)
-            target[idx].update(upd)
-            save_store(store); sync_to_finance(store); st.rerun()
-        if s2.button("Remove", key=key + "del", width="stretch"):
-            target.pop(idx)
-            save_store(store); sync_to_finance(store); st.rerun()
+        st.caption("XIRR needs a start date. Turn on Edit and fill in Since.")
 
     left, right = st.columns(2)
     def split(key):
@@ -1007,12 +1019,202 @@ def _funds_overview(store, accounts, funds):
         ui.section("By account"); ui.bars(split(lambda f: f["_account_name"]), scale=cur)
 
 
+def import_parsed(parsed, target=None, name="", relation="Self"):
+    """Store a parsed statement. Returns a sentence for the user, or None if it wasn't saved."""
+    store = get_store()
+    accounts = get_accounts(store)
+    new = cas_to_funds(parsed)
+    if not new:
+        return None
+    per, inv = parsed.get("statement_period", {}), parsed.get("investor", {})
+    by_acc = {}
+    for f in new:
+        by_acc.setdefault(f.get("_import_account_id"), []).append(f)
+    added = updated = 0
+    for imp_id, rows in by_acc.items():
+        who, rel, acc = (rows[0].get("_import_account_name") or imp_id, rows[0].get("_import_relation") or "Self", None) if imp_id else (name.strip() or "My Holdings", relation, target)
+        acc = acc or next((a for a in accounts if accounts[a].get("name", "").strip().lower() == who.lower()), None)
+        if not acc:
+            acc = f"mf_{len(accounts) + 1}_{int(time.time())}"
+            accounts[acc] = {"name": who, "relation": rel, "pan": inv.get("pan", ""), "source": parsed.get("file_type") or "Import",
+                             "import_date": datetime.date.today().isoformat(), "funds": []}
+        a, u = merge_funds(accounts[acc].setdefault("funds", []), [{k: v for k, v in f.items() if not k.startswith("_import_")} for f in rows])
+        added, updated = added + a, updated + u
+        accounts[acc]["statement_period"] = f"{per.get('from', '')} to {per.get('to', '')}"
+    store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
+    if not save_store(store):
+        return None
+    sync_to_finance(store)
+    return f"Mutual funds: {added} added, {updated} updated. Funds that aren't in the file stay; delete the ones you sold with Edit."
+
+def quick_nav_update():
+    """Today's NAVs for funds identified in the AMFI list: one download, no searching. For use when the app opens."""
+    store = get_store()
+    rows = [f for a in store.get("accounts", {}).values() for f in a.get("funds", [])] + store.get("funds", [])
+    if not rows or str(store.get("last_refresh", "")).startswith(datetime.datetime.now().strftime("%d %b %Y")):
+        return
+    idx, n = amfi_index(), 0
+    for f in rows:
+        hit = idx["by_isin"].get(f.get("isin")) or idx["by_code"].get(str(f.get("scheme_code") or ""))
+        if hit:
+            f.update(scheme_code=hit["code"], latest_nav=hit["nav"], nav_date=hit["date"])
+            if num(f.get("units")):
+                f["current_value"] = round(num(f["units"]) * hit["nav"], 2)
+                f["pnl"] = round(f["current_value"] - num(f.get("invested")), 2)
+            n += 1
+    if n:
+        store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
+        save_store(store, quiet=True)
+
+
+def _accounts_panel(store, accounts):
+    if accounts:
+        for acc_id, acc in list(accounts.items()):
+            af = acc.get("funds", [])
+            c1, c2 = st.columns([12, 1], vertical_alignment="center")
+            with c1:
+                ui.rows([f'<b style="flex:1">{esc(acc.get("name", ""))}</b><span>{esc(acc.get("relation", ""))}</span><span>PAN {esc(mask_pan(acc.get("pan")))}</span>'
+                         f'<span>{len(af)} funds</span><b>{fmt(sum(fund_value(f) for f in af))}</b>'])
+            with c2:
+                if st.button(":material/delete:", key=f"del_acc_{acc_id}", help="Delete account", type="tertiary"):
+                    st.session_state[f"confirm_del_{acc_id}"] = True
+            if st.session_state.get(f"confirm_del_{acc_id}"):
+                st.warning(f"Delete **{acc.get('name','')}** and all {len(af)} funds?")
+                dc1, dc2, _ = st.columns([1,1,4])
+                with dc1:
+                    if st.button("Yes, delete", key=f"yes_{acc_id}", type="primary"):
+                        del accounts[acc_id]
+                        st.session_state.pop(f"confirm_del_{acc_id}", None)
+                        save_store(store)
+                        sync_to_finance(store)
+                        st.rerun()
+                with dc2:
+                    if st.button("Cancel", key=f"no_{acc_id}"):
+                        st.session_state.pop(f"confirm_del_{acc_id}", None)
+                        st.rerun()
+    else:
+        st.info("No accounts yet. Import a CAS PDF to create one automatically.")
+
+    st.markdown("**Add a family member**")
+    am1, am2, am3 = st.columns(3)
+    with am1: acc_name_i = st.text_input("Name", key="acc_name_i", placeholder="Priya Kumar")
+    with am2: acc_rel_i  = st.selectbox("Relation", ACCOUNT_RELATIONS, key="acc_rel_i")
+    with am3: acc_pan_i  = st.text_input("PAN (optional)", key="acc_pan_i")
+    if st.button("Add Account", key="add_acc_btn", type="primary"):
+        if acc_name_i.strip():
+            aid = f"acc_{len(accounts)+1}_{int(datetime.datetime.now().timestamp())}"
+            accounts[aid] = {
+                "name": acc_name_i.strip(), "relation": acc_rel_i,
+                "pan": acc_pan_i.strip().upper(), "funds": [],
+                "source": "Manual", "statement_period": "",
+                "import_date": datetime.date.today().isoformat(),
+            }
+            save_store(store)
+            st.success(f"Account **{acc_name_i}** created. Import CAS or add funds manually.")
+            st.rerun()
+        else:
+            st.error("Enter the account holder name.")
+
+
+def _add_fund_panel(store, accounts):
+    if accounts:
+        add_opts = {"No account": "manual"}
+        for aid, acc in accounts.items():
+            add_opts[f"{acc.get('relation','')} — {acc.get('name','')}"] = aid
+        add_lbl = st.selectbox("Add to:", list(add_opts.keys()), key="add_acc_sel")
+        add_aid = add_opts[add_lbl]
+    else:
+        add_aid = "manual"
+        st.info("This fund won't belong to a family account. You can add accounts below.")
+
+    sq = st.text_input("Search fund name",
+                       placeholder="e.g. Mirae Asset Large Cap, HDFC Mid Cap",
+                       key="af_search")
+    sel_fund = None
+    if sq and len(sq) >= 3:
+        with st.spinner("Searching AMFI..."):
+            results = search_funds(sq)
+        if results:
+            opts = {f"{r['schemeName']} (#{r['schemeCode']})": r for r in results}
+            chosen = st.selectbox("Select", list(opts.keys()), key="af_sel")
+            sel_fund = opts[chosen]
+            nd = fetch_latest_nav(sel_fund["schemeCode"])
+            if nd:
+                st.caption(f"NAV ₹{nd['nav']:,.4f} on {nd['date']}")
+        else:
+            st.warning("No matching funds found.")
+
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        mf_name = st.text_input("Fund name *",
+                                 value=sel_fund["schemeName"] if sel_fund else "",
+                                 key="af_name")
+    with d2: mf_cat = st.selectbox("Category", MF_CATEGORIES, key="af_cat")
+    with d3: mf_sip = st.number_input("Monthly SIP Rs", 0, 1000000, 0, 500, key="af_sip")
+
+    d4, d5, d6 = st.columns(3)
+    with d4: mf_units   = st.number_input("Units held", 0.0, 1e7, 0.0, 0.001,
+                                           format="%.3f", key="af_units")
+    with d5: mf_avg_nav = st.number_input("Avg purchase NAV Rs", 0.0, 1e5, 0.0, 0.01,
+                                           format="%.4f", key="af_avg_nav")
+    with d6: mf_inv     = st.number_input("Invested Rs (0=auto)", 0, 10_000_000, 0, 1000,
+                                           key="af_inv")
+    d7, d8 = st.columns(2)
+    with d7: mf_since = st.text_input("Since MM/YYYY", placeholder="01/2021", key="af_since")
+    with d8: mf_folio = st.text_input("Folio (optional)", key="af_folio")
+
+    auto_inv = mf_units * mf_avg_nav if mf_units > 0 and mf_avg_nav > 0 else 0
+    disp_inv = mf_inv if mf_inv > 0 else auto_inv
+    if auto_inv > 0 and mf_inv == 0:
+        st.caption(f"Auto-calc invested: {fmt(auto_inv)}")
+
+    if st.button("Add Fund", key="do_add", type="primary"):
+        if not mf_name.strip():
+            st.error("Fund name required.")
+        else:
+            sc   = sel_fund["schemeCode"] if sel_fund else None
+            nd   = fetch_latest_nav(sc) if sc else {}
+            lnav = nd.get("nav", mf_avg_nav or 0)
+            ldt  = nd.get("date", "")
+            cur  = mf_units * lnav if mf_units > 0 and lnav > 0 else disp_inv
+            sd   = ""
+            try:
+                m2, y2 = mf_since.split("/")
+                sd = datetime.date(int(y2), int(m2), 1).isoformat()
+            except Exception:
+                pass
+
+            nf = {
+                "name": mf_name.strip(), "scheme_code": sc,
+                "isin": "", "amfi": "", "amc": "", "folio": mf_folio,
+                "category": mf_cat, "units": mf_units, "avg_nav": mf_avg_nav,
+                "invested": disp_inv, "current_value": cur,
+                "latest_nav": lnav, "nav_date": ldt,
+                "sip": mf_sip, "since": mf_since, "since_date": sd,
+                "source": "Manual",
+            }
+            if add_aid == "manual":
+                store.setdefault("funds", []).append(nf)
+            else:
+                accounts[add_aid].setdefault("funds", []).append(nf)
+
+            store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
+            save_store(store)
+            sync_to_finance(store)
+            for k in ["af_search","af_name","af_units","af_avg_nav",
+                      "af_inv","af_sip","af_since","af_folio","af_sel"]:
+                st.session_state.pop(k, None)
+            st.success(f"Added **{mf_name.strip()}** — current value {fmt(cur)}")
+            st.rerun()
+
+
 def page_mf_portfolio():
     store    = get_store()
     accounts = get_accounts(store)
     funds    = all_funds(store)
 
-    head, btn = st.columns([5, 1.2], vertical_alignment="center")
+    head, up, btn = st.columns([4, 1.1, 1.3], vertical_alignment="center")
+    with up: ui.upload_button("mf_upload")
     with head:
         ui.page_header("Mutual funds", f"{len(funds)} funds · {len(accounts)} accounts · NAVs refreshed {store.get('last_refresh', 'never')}")
     with btn:
@@ -1029,379 +1231,94 @@ def page_mf_portfolio():
                 notify(f"{len(funds) - n} fund(s) couldn't be matched to a live NAV and keep their last known value.", "info")
             st.rerun()
 
-    t1, t2, t3, t4, t5 = ui.tabs(["Funds", "Analyze a fund", "Import statement", "Add fund", "Accounts"], "mf_tabs")
-
-    if t1.open:
-        if not funds:
-            ui.empty("No funds yet", "Import your CAS statement, or add a fund by name.")
-        else:
-            _funds_overview(store, accounts, funds)
-
-    # ═════════════════════════════ ACCOUNTS ═══════════════════
-    if t5.open:
-        if accounts:
-            for acc_id, acc in list(accounts.items()):
-                af = acc.get("funds", [])
-                c1, c2 = st.columns([12, 1], vertical_alignment="center")
-                with c1:
-                    ui.rows([f'<b style="flex:1">{esc(acc.get("name", ""))}</b><span>{esc(acc.get("relation", ""))}</span><span>PAN {esc(mask_pan(acc.get("pan")))}</span>'
-                             f'<span>{len(af)} funds</span><b>{fmt(sum(fund_value(f) for f in af))}</b>'])
-                with c2:
-                    if st.button(":material/delete:", key=f"del_acc_{acc_id}", help="Delete account", type="tertiary"):
-                        st.session_state[f"confirm_del_{acc_id}"] = True
-                if st.session_state.get(f"confirm_del_{acc_id}"):
-                    st.warning(f"Delete **{acc.get('name','')}** and all {len(af)} funds?")
-                    dc1, dc2, _ = st.columns([1,1,4])
-                    with dc1:
-                        if st.button("Yes, delete", key=f"yes_{acc_id}", type="primary"):
-                            del accounts[acc_id]
-                            st.session_state.pop(f"confirm_del_{acc_id}", None)
-                            save_store(store)
-                            sync_to_finance(store)
-                            st.rerun()
-                    with dc2:
-                        if st.button("Cancel", key=f"no_{acc_id}"):
-                            st.session_state.pop(f"confirm_del_{acc_id}", None)
-                            st.rerun()
-        else:
-            st.info("No accounts yet. Import a CAS PDF to create one automatically.")
-
-        ui.section("Add an account")
-        am1, am2, am3 = st.columns(3)
-        with am1: acc_name_i = st.text_input("Name", key="acc_name_i", placeholder="Priya Kumar")
-        with am2: acc_rel_i  = st.selectbox("Relation", ACCOUNT_RELATIONS, key="acc_rel_i")
-        with am3: acc_pan_i  = st.text_input("PAN (optional)", key="acc_pan_i")
-        if st.button("Add Account", key="add_acc_btn", type="primary"):
-            if acc_name_i.strip():
-                aid = f"acc_{len(accounts)+1}_{int(datetime.datetime.now().timestamp())}"
-                accounts[aid] = {
-                    "name": acc_name_i.strip(), "relation": acc_rel_i,
-                    "pan": acc_pan_i.strip().upper(), "funds": [],
-                    "source": "Manual", "statement_period": "",
-                    "import_date": datetime.date.today().isoformat(),
-                }
-                save_store(store)
-                st.success(f"Account **{acc_name_i}** created. Import CAS or add funds manually.")
-                st.rerun()
-            else:
-                st.error("Enter the account holder name.")
+    if not funds:
+        ui.empty("No funds yet", "Upload your CAS statement, or add a fund by name below.")
+    else:
+        _funds_overview(store, accounts, funds)
+    with st.expander("Add one fund by name"):
+        _add_fund_panel(store, accounts)
+    with st.expander("Family accounts"):
+        _accounts_panel(store, accounts)
 
 
-    # ═════════════════════════════ IMPORT CAS ═════════════════
-    if t3.open:
-        # ── Show post-import confirmation (survives rerun) ──────
-        if st.session_state.get("_import_ok"):
-            msg = st.session_state.pop("_import_ok")
-            st.success(msg)
+def advise_funds():
+    """Advisor: how each fund is doing, and against the Nifty 50."""
+    store = get_store()
+    accounts, funds = get_accounts(store), all_funds(store)
+    if not funds:
+        ui.empty("No funds yet", "Upload your CAS statement first.")
+        return
+    dated = [(f, fl) for f in funds for fl in (fund_flows(f)[0],) if fl]
+    if dated:
+        nifty = [(f, same_money_in_nifty(fl)) for f, fl in dated]
+        nifty = [(f, n) for f, n in nifty if n]
+        if nifty:
+            mine, theirs = sum(fund_value(f) for f, _ in nifty), sum(n for _, n in nifty)
+            ui.section("Compared with Nifty 50", "The same money on the same dates in the index, without dividends")
+            ui.kpis([("Your funds", ui.money(mine), f"{len(nifty)} of {len(funds)} funds have dates", ""), ("Same money in Nifty 50", ui.money(theirs), "", ""),
+                     ("Difference", ui.money(mine - theirs, True), "You are ahead" if mine >= theirs else "Nifty 50 is ahead", ui.tone(mine - theirs))])
+    ui.section("Look at one fund")
+    if accounts:
+        af_opts = {"All accounts": None}
+        for aid, acc in accounts.items():
+            af_opts[f"{acc.get('relation','')} — {acc.get('name','')}"] = aid
+        af_lbl = st.selectbox("Filter by account", list(af_opts.keys()), key="an_filter")
+        af_id  = af_opts[af_lbl]
+        filtered = [f for f in funds if af_id is None or f.get("_account_id") == af_id]
+    else:
+        filtered = funds
 
-        # ── Step 1: Upload & Parse ───────────────────────────────
-        st.caption("Use the consolidated account statement (CAS) that CDSL, NSDL, CAMS or KFintech emails you, or an Excel holdings export.")
-        cas_format = st.radio("Format", ["PDF (CDSL/NSDL/CAMS/KFintech CAS)", "Excel"],
-                               horizontal=True, key="cas_format_choice", label_visibility="collapsed")
+    if not filtered:
+        st.info("No funds in selected account.")
+        return
 
-        if cas_format.startswith("PDF"):
-            cas_file = st.file_uploader(
-                "Upload CAS PDF", type=["pdf"], key="cas_pdf_up",
-                help="The monthly/annual CAS PDF emailed by CDSL (cdslindia.com) or NSDL — usually password-protected."
-            )
-            cas_password = st.text_input(
-                "PDF Password (if protected)", type="password", key="cas_pdf_pw",
-                help="Usually your PAN in uppercase, or PAN+DOB depending on the issuer — check the email that sent you the CAS."
-            )
-            if cas_file:
-                file_bytes = cas_file.read()
-                st.info(f"**{cas_file.name}** ready")
-                if st.button("Parse PDF", key="parse_pdf_btn", type="primary"):
-                    with st.spinner("Reading CAS PDF — this can take a few seconds…"):
-                        parsed = parse_cas_pdf(file_bytes, cas_password)
-                    if not parsed.get("ok"):
-                        st.error("Parse failed: " + " | ".join(parsed.get("errors", ["Unknown error"])))
-                        st.markdown('<div style="font-size:11px;color:var(--text-muted);">Common fixes: double-check the password, or make sure this is a genuine CDSL/NSDL CAS PDF (not a screenshot/scan).</div>', unsafe_allow_html=True)
-                    else:
-                        st.session_state["_cas_parsed"] = parsed
-                        st.session_state["_cas_is_excel"] = False
-                        nf = len(parsed.get("folios", []))
-                        ns = sum(len(x["schemes"]) for x in parsed.get("folios", []))
-                        st.success(f"Parsed: {nf} folio(s), {ns} fund(s) found")
-        else:
-            cas_file = st.file_uploader(
-                "Mutual fund holdings (.xlsx)",
-                type=["xlsx"], key="cas_excel_up"
-            )
-            ui.format_downloads(("mf",), "mf")
-            if cas_file:
-                file_bytes = cas_file.read()
-                st.info(f"**{cas_file.name}** ready")
-                if st.button("Parse Excel", key="parse_btn", type="primary"):
-                    with st.spinner("Reading Excel..."):
-                        parsed = parse_mf_excel_router(file_bytes)
-                    if not parsed.get("ok"):
-                        st.error("Parse failed: " + " | ".join(parsed.get("errors",[])))
-                    else:
-                        st.session_state["_cas_parsed"] = parsed
-                        st.session_state["_cas_is_excel"] = True
-                        nf = len(parsed.get("folios",[]))
-                        ns = sum(len(x["schemes"]) for x in parsed.get("folios",[]))
-                        st.success(f"Parsed: {nf} folio(s), {ns} fund(s) found")
+    idx = st.selectbox(
+        "Select fund",
+        range(len(filtered)),
+        format_func=lambda i: (
+            f"{filtered[i].get('name','')[:50]}"
+            + (f" — {filtered[i].get('_account_name','')}" if len(accounts) > 1 else "")
+        ),
+        key="an_sel"
+    )
+    f  = filtered[idx]
+    sc = f.get("scheme_code")
 
-        # ── Step 2: Import ───────────────────────────────────────
-        if st.session_state.get("_cas_parsed"):
-            pc = st.session_state["_cas_parsed"]
-            ns = sum(len(x["schemes"]) for x in pc.get("folios",[]))
-            inv = pc.get("investor",{})
+    history = []
+    if sc:
+        with st.spinner("Loading NAV history..."):
+            history = fetch_nav_history(sc)
 
-            ui.section(f"{ns} funds found")
-            if inv.get("name"): st.caption(f"Statement of {inv['name']}")
-
-            # Preview funds
-            with st.expander(f"Preview {ns} funds", expanded=False):
-                for folio in pc.get("folios",[]):
-                    for s in folio.get("schemes",[]):
-                        st.write(f"• {s.get('scheme','')} — {s.get('units',0)} units — {fmt(s.get('cost',0))} invested")
-
-            # A PDF belongs to one person: match by PAN, then name, and let the user decide.
-            target, new_name, new_rel = None, "", "Self"
-            if not any(fo.get("_account_id") for fo in pc.get("folios", [])):
-                ids = [None] + list(accounts)
-                pan, nm = inv.get("pan", ""), inv.get("name", "").strip().lower()
-                guess = next((a for a in accounts if pan and accounts[a].get("pan") == pan), None) \
-                    or next((a for a in accounts if nm and accounts[a].get("name", "").strip().lower() == nm), None)
-                target = st.selectbox("Import into", ids, index=ids.index(guess), key="cas_target",
-                    format_func=lambda a: "New account" if a is None else f"{accounts[a].get('relation','')} — {accounts[a].get('name','')}")
-                if target is None:
-                    na, nb = st.columns(2)
-                    with na: new_name = st.text_input("Account holder", value=inv.get("name", ""), key="cas_new_name")
-                    with nb: new_rel = st.selectbox("Relation", ACCOUNT_RELATIONS, key="cas_new_rel")
-            st.caption("Funds already in the account are updated to this statement; your SIPs, dates and categories are kept. "
-                       "Funds missing from the statement are left as they are — delete them if you have sold them.")
-
-            col1, col2 = st.columns([1,4])
-            with col1:
-                if st.button("Import Funds", key="do_import", type="primary", width='stretch'):
-                    try:
-                        with st.spinner("Importing..."):
-                            new_funds = cas_to_funds(pc)
-
-                        if not new_funds:
-                            st.error("No funds with units were found in this file.")
-                        else:
-                            inv_info   = pc.get("investor", {})
-                            per        = pc.get("statement_period", {})
-                            period_str = f"{per.get('from','')} to {per.get('to','')}"
-                            total_added = total_updated = 0
-
-                            # Group by account
-                            by_acc = {}
-                            for f in new_funds:
-                                by_acc.setdefault(f.get("_import_account_id","SELF"), []).append(f)
-
-                            for imp_id, flist in by_acc.items():
-                                ff       = flist[0]
-                                imp_name = ff.get("_import_account_name", imp_id)
-                                imp_rel  = ff.get("_import_relation", "Self")
-                                if imp_id == "SELF":           # PDF: use the choice made above
-                                    imp_name, imp_rel = new_name.strip() or "My Holdings", new_rel
-
-                                # Find or create account
-                                mid = target if imp_id == "SELF" else None
-                                for eid, ea in accounts.items():
-                                    if not mid and ea.get("name","").lower() == imp_name.lower():
-                                        mid = eid; break
-                                if not mid:
-                                    mid = f"mf_{imp_id}_{int(time.time())}"
-                                    accounts[mid] = {
-                                        "name":             imp_name,
-                                        "relation":         imp_rel,
-                                        "pan":              inv_info.get("pan",""),
-                                        "source":           pc.get("file_type") or "Import",
-                                        "statement_period": period_str,
-                                        "import_date":      str(__import__("datetime").date.today()),
-                                        "funds":            [],
-                                    }
-
-                                # Add funds
-                                clean    = [{k:v for k,v in f.items() if not k.startswith("_import_")} for f in flist]
-                                added, updated = merge_funds(accounts[mid].setdefault("funds", []), clean)
-                                total_added += added; total_updated += updated
-                                accounts[mid]["statement_period"] = period_str
-
-                            # Save
-                            store["accounts"] = accounts
-                            store["last_refresh"] = str(__import__("datetime").datetime.now().strftime("%d %b %Y %H:%M"))
-                            if save_store(store):
-                                sync_to_finance(store)
-                                st.session_state["_import_ok"] = f"{total_added} fund(s) added, {total_updated} updated."
-                            st.session_state.pop("_cas_parsed", None)
-                            st.session_state.pop("_cas_is_excel", None)
-                            st.rerun()
-
-                    except Exception:
-                        _log.error("MF import failed", exc_info=True)
-                        st.error("Something went wrong while importing. Please check the file and try again.")
-
-            with col2:
-                if st.button("✕ Discard", key="discard_cas"):
-                    st.session_state.pop("_cas_parsed", None)
-                    st.session_state.pop("_cas_is_excel", None)
-                    st.rerun()
-
-
-    if t4.open:
-        if accounts:
-            add_opts = {"No account (manual pool)": "manual"}
-            for aid, acc in accounts.items():
-                add_opts[f"{acc.get('relation','')} — {acc.get('name','')}"] = aid
-            add_lbl = st.selectbox("Add to:", list(add_opts.keys()), key="add_acc_sel")
-            add_aid = add_opts[add_lbl]
-        else:
-            add_aid = "manual"
-            st.info("No accounts yet — fund will go into the manual pool.")
-
-        sq = st.text_input("Search fund name",
-                           placeholder="e.g. Mirae Asset Large Cap, HDFC Mid Cap",
-                           key="af_search")
-        sel_fund = None
-        if sq and len(sq) >= 3:
-            with st.spinner("Searching AMFI..."):
-                results = search_funds(sq)
-            if results:
-                opts = {f"{r['schemeName']} (#{r['schemeCode']})": r for r in results}
-                chosen = st.selectbox("Select", list(opts.keys()), key="af_sel")
-                sel_fund = opts[chosen]
-                nd = fetch_latest_nav(sel_fund["schemeCode"])
-                if nd:
-                    st.caption(f"NAV ₹{nd['nav']:,.4f} on {nd['date']}")
-            else:
-                st.warning("No matching funds found.")
-
-        d1, d2, d3 = st.columns(3)
-        with d1:
-            mf_name = st.text_input("Fund name *",
-                                     value=sel_fund["schemeName"] if sel_fund else "",
-                                     key="af_name")
-        with d2: mf_cat = st.selectbox("Category", MF_CATEGORIES, key="af_cat")
-        with d3: mf_sip = st.number_input("Monthly SIP Rs", 0, 1000000, 0, 500, key="af_sip")
-
-        d4, d5, d6 = st.columns(3)
-        with d4: mf_units   = st.number_input("Units held", 0.0, 1e7, 0.0, 0.001,
-                                               format="%.3f", key="af_units")
-        with d5: mf_avg_nav = st.number_input("Avg purchase NAV Rs", 0.0, 1e5, 0.0, 0.01,
-                                               format="%.4f", key="af_avg_nav")
-        with d6: mf_inv     = st.number_input("Invested Rs (0=auto)", 0, 10_000_000, 0, 1000,
-                                               key="af_inv")
-        d7, d8 = st.columns(2)
-        with d7: mf_since = st.text_input("Since MM/YYYY", placeholder="01/2021", key="af_since")
-        with d8: mf_folio = st.text_input("Folio (optional)", key="af_folio")
-
-        auto_inv = mf_units * mf_avg_nav if mf_units > 0 and mf_avg_nav > 0 else 0
-        disp_inv = mf_inv if mf_inv > 0 else auto_inv
-        if auto_inv > 0 and mf_inv == 0:
-            st.caption(f"Auto-calc invested: {fmt(auto_inv)}")
-
-        if st.button("Add Fund", key="do_add", type="primary"):
-            if not mf_name.strip():
-                st.error("Fund name required.")
-            else:
-                sc   = sel_fund["schemeCode"] if sel_fund else None
-                nd   = fetch_latest_nav(sc) if sc else {}
-                lnav = nd.get("nav", mf_avg_nav or 0)
-                ldt  = nd.get("date", "")
-                cur  = mf_units * lnav if mf_units > 0 and lnav > 0 else disp_inv
-                sd   = ""
-                try:
-                    m2, y2 = mf_since.split("/")
-                    sd = datetime.date(int(y2), int(m2), 1).isoformat()
-                except Exception:
-                    pass
-
-                nf = {
-                    "name": mf_name.strip(), "scheme_code": sc,
-                    "isin": "", "amfi": "", "amc": "", "folio": mf_folio,
-                    "category": mf_cat, "units": mf_units, "avg_nav": mf_avg_nav,
-                    "invested": disp_inv, "current_value": cur,
-                    "latest_nav": lnav, "nav_date": ldt,
-                    "sip": mf_sip, "since": mf_since, "since_date": sd,
-                    "source": "Manual",
-                }
-                if add_aid == "manual":
-                    store.setdefault("funds", []).append(nf)
-                else:
-                    accounts[add_aid].setdefault("funds", []).append(nf)
-
-                store["last_refresh"] = datetime.datetime.now().strftime("%d %b %Y %H:%M")
-                save_store(store)
-                sync_to_finance(store)
-                for k in ["af_search","af_name","af_units","af_avg_nav",
-                          "af_inv","af_sip","af_since","af_folio","af_sel"]:
-                    st.session_state.pop(k, None)
-                st.success(f"Added **{mf_name.strip()}** — current value {fmt(cur)}")
-                st.rerun()
-
-    # ═════════════════════════════ ANALYZE ════════════════════
-    if t2.open:
-        if not funds:
-            st.info("Add funds first to see analysis.")
-            return
-
-        if accounts:
-            af_opts = {"All accounts": None}
-            for aid, acc in accounts.items():
-                af_opts[f"{acc.get('relation','')} — {acc.get('name','')}"] = aid
-            af_lbl = st.selectbox("Filter by account", list(af_opts.keys()), key="an_filter")
-            af_id  = af_opts[af_lbl]
-            filtered = [f for f in funds if af_id is None or f.get("_account_id") == af_id]
-        else:
-            filtered = funds
-
-        if not filtered:
-            st.info("No funds in selected account.")
-            return
-
-        idx = st.selectbox(
-            "Select fund",
-            range(len(filtered)),
-            format_func=lambda i: (
-                f"{filtered[i].get('name','')[:50]}"
-                + (f" — {filtered[i].get('_account_name','')}" if len(accounts) > 1 else "")
-            ),
-            key="an_sel"
-        )
-        f  = filtered[idx]
-        sc = f.get("scheme_code")
-
-        history = []
-        if sc:
-            with st.spinner("Loading NAV history..."):
-                history = fetch_nav_history(sc)
-
-        inv  = f.get("invested", 0)
-        cur  = f.get("current_value", inv)
-        units= f.get("units", 0)
-        sip  = f.get("sip", 0)
-        ar   = abs_ret(inv, cur)
-        xi, xi_basis = fund_xirr(f)
-        ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
-                 ("Gain", ui.money(cur - inv, True), ui.pct(ar), ui.tone(cur - inv)),
-                 ("XIRR", ui.pct(xi) if xi is not None else "—", {"transactions": "From your transactions", "estimate": "Estimated from start date and SIP"}.get(xi_basis, "Add a start date to see this"), ui.tone(xi)),
-                 ("Latest NAV", f"₹{num(f.get('latest_nav')):,.2f}", f"Your average {num(f.get('avg_nav')):,.2f}" if num(f.get("avg_nav")) else "", "")])
-        if history:
-            ui.section("NAV over the past year")
-            ui.kpis([(lbl, ui.pct(r) if r is not None else "—", "", ui.tone(r)) for lbl, r in
-                     ((l, nav_period_ret(history, d)) for l, d in (("1 week", 7), ("1 month", 30), ("3 months", 91), ("6 months", 182), ("1 year", 365)))])
-            import plotly.graph_objects as go
-            pts = sorted((to_date(h["date"]), num(h["nav"])) for h in history if to_date(h["date"]) and num(h["nav"]) > 0)
-            fig = go.Figure(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines", name="NAV", line=dict(color=ui.SERIES[0], width=2), hovertemplate="₹%{y:,.2f}<extra></extra>"))
-            if num(f.get("avg_nav")):
-                fig.add_hline(y=num(f["avg_nav"]), line=dict(color=ui.MUTED, width=1, dash="dot"), annotation_text="Your average cost", annotation_font=dict(color=ui.SOFT, size=11))
-            ui.plot(fig, height=300, legend=False, key="nav_chart")
-        else:
-            st.caption("NAV history isn't available for this fund.")
-        if sip > 0:
-            rate = min(15.0, max(6.0, xi if xi is not None else 10.0))     # keep long projections realistic
-            r = rate / 1200
-            ui.section("If you keep the SIP going", f"{fmt(sip)} a month at {rate:.1f}% a year, new contributions only")
-            ui.kpis([(f"{y} years", fmt(sip * ((1 + r) ** (y * 12) - 1) / r * (1 + r)), f"Paid in {fmt(sip * 12 * y)}", "") for y in (3, 5, 10, 15)])
-        st.caption("Past returns don't guarantee future performance.")
+    inv  = f.get("invested", 0)
+    cur  = f.get("current_value", inv)
+    units= f.get("units", 0)
+    sip  = f.get("sip", 0)
+    ar   = abs_ret(inv, cur)
+    xi, xi_basis = fund_xirr(f)
+    n50 = same_money_in_nifty(fund_flows(f)[0])
+    ui.kpis([("Current value", ui.money(cur), "", ""), ("Invested", ui.money(inv), "", ""),
+             ("Gain", ui.money(cur - inv, True), ui.pct(ar), ui.tone(cur - inv)),
+             ("XIRR", ui.pct(xi) if xi is not None else "—", {"transactions": "From your transactions", "estimate": "Estimated from start date and SIP"}.get(xi_basis, "Add a start date to see this"), ui.tone(xi)),
+             *([("Same money in Nifty 50", ui.money(n50), "Without dividends", "")] if n50 else []),
+             ("Latest NAV", f"₹{num(f.get('latest_nav')):,.2f}", f"Your average {num(f.get('avg_nav')):,.2f}" if num(f.get("avg_nav")) else "", "")])
+    if history:
+        ui.section("NAV over the past year")
+        ui.kpis([(lbl, ui.pct(r) if r is not None else "—", "", ui.tone(r)) for lbl, r in
+                 ((l, nav_period_ret(history, d)) for l, d in (("1 week", 7), ("1 month", 30), ("3 months", 91), ("6 months", 182), ("1 year", 365)))])
+        import plotly.graph_objects as go
+        pts = sorted((to_date(h["date"]), num(h["nav"])) for h in history if to_date(h["date"]) and num(h["nav"]) > 0)
+        fig = go.Figure(go.Scatter(x=[p[0] for p in pts], y=[p[1] for p in pts], mode="lines", name="NAV", line=dict(color=ui.SERIES[0], width=2), hovertemplate="₹%{y:,.2f}<extra></extra>"))
+        if num(f.get("avg_nav")):
+            fig.add_hline(y=num(f["avg_nav"]), line=dict(color=ui.MUTED, width=1, dash="dot"), annotation_text="Your average cost", annotation_font=dict(color=ui.SOFT, size=11))
+        ui.plot(fig, height=300, legend=False, key="nav_chart")
+    else:
+        st.caption("NAV history isn't available for this fund.")
+    if sip > 0:
+        rate = min(15.0, max(6.0, xi if xi is not None else 10.0))     # keep long projections realistic
+        r = rate / 1200
+        ui.section("If you keep the SIP going", f"{fmt(sip)} a month at {rate:.1f}% a year, new contributions only")
+        ui.kpis([(f"{y} years", fmt(sip * ((1 + r) ** (y * 12) - 1) / r * (1 + r)), f"Paid in {fmt(sip * 12 * y)}", "") for y in (3, 5, 10, 15)])
+    st.caption("Past returns don't guarantee future performance.")
 
 
 # ── Backwards-compat exports ──────────

@@ -9,7 +9,7 @@ import html as _html
 import logging
 from datetime import datetime
 
-from equitex.core import clean_profile, fund_value, has_price, holding_value, loan_balance, num
+from equitex.core import RELATIONS, account_owner, asset_group, ASSET_GROUPS, deposit_owner, owner_key, owner_names, rename_owner, clean_deposit, clean_profile, fd_values, rd_values, to_date, fund_value, has_price, holding_value, loan_balance, num
 
 import equitex.ui as ui
 
@@ -23,18 +23,11 @@ BENCHMARKS = {
 INFLATION = 6.0
 
 # ── Expense categories with icons ────────────────────────────────
-FIXED_EXPENSES = ["Rent", "Home Loan EMI", "Car Loan EMI", "School / College Fees", "Life Insurance Premium",
-                  "Health Insurance Premium", "Vehicle Insurance", "OTT / Subscriptions"]
-VARIABLE_EXPENSES = ["Groceries", "Fuel & Transport", "Dining Out", "Entertainment", "Clothing & Shopping",
-                     "Medical & Health", "Travel & Vacation", "Gifts & Personal Care", "Parents / Dependants"]
-SAVINGS_TYPES = ["PPF", "NPS", "Mutual Fund SIP", "Stock SIP", "Gold SIP", "FD / RD", "Emergency Fund",
-                 "Property EMI (Investment)"]
 ASSET_TYPES = ["Stocks", "Mutual Fund", "PPF", "NPS", "EPF", "FD / RD",
-               "Gold", "Real Estate", "Savings Account", "Other"]
+               "Gold", "Real Estate", "Savings Account", "Money lent", "Other"]
 GOAL_TYPES = ["Retirement", "Home Purchase", "Child Education",
               "Child Marriage", "Emergency Fund", "Vehicle", "Travel", "Other"]
 
-OWNER_COLORS = {"self": ui.SERIES[0], "spouse": ui.SERIES[4], "joint": ui.SERIES[5]}
 
 # ═══════════════════════════════════════════════════════════════════
 # HELPERS
@@ -107,9 +100,6 @@ def esc(v):
     return _html.escape("" if v is None else str(v), quote=True)
 
 # ─── Owner tag HTML ───────────────────────────────────────────────
-def owner_tag_html(owner, self_name="Self", spouse_name="Spouse"):
-    label = {"self": self_name, "spouse": spouse_name, "joint": "Joint"}.get(owner, owner)
-    return ui.tag(label)
 
 # ═══════════════════════════════════════════════════════════════════
 # PERSISTENCE — routed through equitex.store (per-account, Supabase + RLS).
@@ -141,6 +131,9 @@ def fa_load():
         _log.warning("Stored profile needed repair: %s", problems)
     # Anything already set in this session wins, but nothing stored is dropped.
     st.session_state.fa_profile = {**profile, **st.session_state.get("fa_profile", {})}
+    if not st.session_state.fa_profile.get("self_name"):
+        from equitex.store import current_profile_name
+        st.session_state.fa_profile["self_name"] = current_profile_name() or "Me"
     st.session_state.fa_loaded = True
 
 def get_profile():
@@ -166,14 +159,6 @@ def save_month_budget(mk, data):
     st.session_state.fa_profile = p
     fa_save()
 
-def get_assets():
-    return pget("asset_registry", [])
-
-def save_assets(assets):
-    p = get_profile()
-    p["asset_registry"] = assets
-    st.session_state.fa_profile = p
-    fa_save()
 
 # ═══════════════════════════════════════════════════════════════════
 # UI COMPONENTS
@@ -185,10 +170,9 @@ def sec_header(title, subtitle=""):
 # SECTION: FAMILY PROFILE
 # ═══════════════════════════════════════════════════════════════════
 def render_profile_section():
-    sec_header("Profile")
-
     p = get_profile()
-    with st.expander("Self", expanded=True):
+    st.caption("Everything you add belongs to you unless you pick someone else.")
+    with st.expander("Me", expanded=True):
         c1,c2,c3,c4 = st.columns(4)
         with c1: name     = st.text_input("Your Name", value=_str(pget("self_name")), key="fa_self_name")
         with c2: age      = st.number_input("Age", 18, 80, value=_int(pget("self_age",30),30,18,80), key="fa_self_age")
@@ -205,7 +189,7 @@ def render_profile_section():
         with c6: monthly_inc = st.number_input("Monthly Income (₹)", 0, 10000000, value=_int(pget("self_monthly_inc",0),0,0,10000000), step=1000, key="fa_self_inc")
         with c7: bonus       = st.number_input("Annual Bonus (₹)", 0, 10000000, value=_int(pget("self_bonus",0),0,0,10000000), step=10000, key="fa_self_bonus")
 
-    include_spouse = st.checkbox("Include Spouse / Partner", value=bool(pget("include_spouse",False)), key="fa_include_spouse")
+    include_spouse = st.checkbox("I have a spouse or partner", value=bool(pget("include_spouse",False)), key="fa_include_spouse")
     if include_spouse:
         with st.expander("Spouse / Partner", expanded=True):
             s1,s2,s3 = st.columns(3)
@@ -250,7 +234,38 @@ def render_profile_section():
             })
         st.session_state.fa_profile = p
         fa_save()
-        st.success("Profile saved!")
+        st.rerun()
+
+    ui.section("Other family members", "They can own FDs, stocks, funds, gold, property and loans")
+    members = p.get("members", [])
+    known = {m["name"].lower() for m in members}
+    extra = [n for o, n in all_owner_names(p).items() if o not in ("self", "spouse", "joint") and o.lower() not in known]
+    rows = ui.edit_table([{"Name": m["name"], "Relation": m.get("relation") or "Other", "_id": m["name"]} for m in members] + [{"Name": n, "Relation": "Other", "_id": n} for n in extra],
+                         {"Name": ui.col_text(width="medium"), "Relation": ui.col_pick(RELATIONS)}, key="members", dirty=bool(extra), save_label="Save family")
+    if rows is not None:
+        new, names = dict(p), []
+        for r in rows:
+            name = str(r.get("Name") or "").strip()
+            if not name: continue
+            if name.lower() in [n["name"].lower() for n in names] or owner_key({**p, "members": []}, name) in ("self", "spouse", "joint"):
+                st.error(f"{name} is already in the list."); return
+            names.append({"name": name, "relation": r.get("Relation") or "Other"})
+            old = r.get("_id")
+            if old and old != name:
+                new = rename_owner(new, old, name)
+                from equitex.app import save_portfolios
+                from equitex.funds import get_store, save_store
+                hit = [pf for pf in current_portfolios() if portfolio_owner(p, pf) == old]
+                for pf in hit: pf.update(owner=name, holder=name)
+                if hit: save_portfolios()
+                store = get_store()
+                mine = [a for a in store.get("accounts", {}).values() if account_owner(p, a.get("name"), a.get("relation"), a.get("owner")) == old]
+                for a in mine: a["owner"] = name
+                if mine: save_store(store)
+        new["members"] = names
+        st.session_state.fa_profile = new
+        if fa_save():
+            for k in ("members", "owners", "assets", "fds", "rds", "loans"): ui.edited(k)
         st.rerun()
 
 
@@ -267,98 +282,27 @@ def _budget_summary(budget):
     surplus = income - expenses - savings
     return income, expenses, savings, surplus, fixed, variable
 
-def _owner_split(entries, self_name, spouse_name):
-    """Return totals split by owner."""
-    totals = {"self": 0, "spouse": 0, "joint": 0}
-    for e in entries:
-        owner = e.get("owner", "self")
-        totals[owner] = totals.get(owner, 0) + e.get("amount", 0)
-    return totals
 
-def render_add_entry_form(section_key, mk, label_options=None, label_prefix=""):
-    """Inline add-entry form. Returns True if an entry was added."""
-    p = get_profile()
-    self_name   = p.get("self_name", "Self")
-    spouse_name = p.get("spouse_name", "Spouse") if p.get("include_spouse") else None
-    has_spouse  = bool(p.get("include_spouse"))
+BUDGET_KINDS = {"income": "Income", "fixed": "Fixed expense", "variable": "Variable expense", "savings": "Saving"}
 
-    form_key = f"add_form_{section_key}_{mk}"
-    if not st.session_state.get(f"show_{form_key}"):
-        if st.button(f"+ Add {label_prefix}", key=f"btn_{form_key}", width='content'):
-            st.session_state[f"show_{form_key}"] = True
-            st.rerun()
-        return False
-
-    with st.container():
-        with st.container(border=True):
-            fc1, fc2 = st.columns([3,2])
-            with fc1:
-                if label_options:
-                    preset = st.selectbox("Preset or type custom →", ["— Custom —"] + label_options, key=f"preset_{form_key}")
-                    if preset == "— Custom —":
-                        entry_label = st.text_input("Label", key=f"lbl_{form_key}", placeholder="e.g. Club membership")
-                    else:
-                        entry_label = preset
-                        st.caption(f"Selected: **{entry_label}**")
-                else:
-                    entry_label = st.text_input("Label", key=f"lbl_{form_key}", placeholder="Describe this entry")
-            with fc2:
-                entry_amt = st.number_input("Amount (₹)", min_value=0, max_value=10000000, value=0, step=500, key=f"amt_{form_key}")
-
-            OWNER_OPTS = {self_name: "self"}
-            if has_spouse: OWNER_OPTS[spouse_name] = "spouse"
-            OWNER_OPTS["Joint / Shared"] = "joint"
-            owner_display = st.radio("Paid by / Belongs to", list(OWNER_OPTS.keys()),
-                                      horizontal=True, key=f"owner_{form_key}")
-            owner_val = OWNER_OPTS[owner_display]
-
-            sa, sb, _ = st.columns([1,1,4])
-            saved = False
-            with sa:
-                if st.button("Save", key=f"save_{form_key}", type="primary", width='stretch'):
-                    if entry_label and entry_amt > 0:
-                        budget = get_month_budget(mk)
-                        budget.setdefault(section_key, [])
-                        budget[section_key].append({"label": entry_label, "amount": int(entry_amt), "owner": owner_val})
-                        save_month_budget(mk, budget)
-                        st.session_state[f"show_{form_key}"] = False
-                        saved = True
-                        st.rerun()
-            with sb:
-                if st.button("Cancel", key=f"cancel_{form_key}", width='stretch'):
-                    st.session_state[f"show_{form_key}"] = False
-                    st.rerun()
-    return saved
-
-
-def render_entry_list(section_key, mk, entries, icon_map, amount_color, self_name, spouse_name):
-    """Render list of budget entries with delete buttons."""
-    if not entries:
-        st.caption("Nothing entered yet.")
-        return
-    for i, e in enumerate(entries):
-        c1, c2, _ = st.columns([9, 1, 6], vertical_alignment="center")
-        with c1:
-            st.markdown(f'''<div class="eq-row" style="border:0;padding:4px 0"><b style="flex:1">{esc(e.get("label", ""))}</b>
-                {owner_tag_html(e.get("owner", "self"), self_name, spouse_name)}
-                <b style="min-width:110px;text-align:right">{ui.money(e.get("amount", 0))}</b></div>''', unsafe_allow_html=True)
-        with c2:
-            if st.button(":material/delete:", key=f"del_{section_key}_{mk}_{i}", help="Delete", type="tertiary"):
-                budget = get_month_budget(mk)
-                budget[section_key].pop(i)
-                save_month_budget(mk, budget)
-                st.rerun()
-
+def apply_budget_rows(budget, rows, names):
+    kind_of, owner_of = {v: k for k, v in BUDGET_KINDS.items()}, {v: k for k, v in names.items()}
+    out = {k: [] for k in BUDGET_KINDS}
+    for n, r in enumerate(rows, 1):
+        item, amt = str(r.get("Item") or "").strip(), num(r.get("Amount"))
+        if not item and not amt: continue
+        if not item or not amt or not r.get("Kind"):
+            return None, f"{item or f'Row {n}'} needs an item, a kind and an amount."
+        k0, _, i = str(r.get("_id") or "").partition(":")
+        old = budget[k0][int(i)] if k0 else {}
+        out[kind_of[r["Kind"]]].append({**old, "label": item, "amount": int(amt) if amt == int(amt) else amt, "owner": owner_of.get(r.get("Paid by"), "self")})
+    return out, None
 
 def render_budget_section():
     p = get_profile()
     self_name   = p.get("self_name") or "Self"
     spouse_name = p.get("spouse_name") or "Spouse"
     has_spouse  = bool(p.get("include_spouse"))
-
-    if not p.get("self_name"):
-        st.info("Fill in the Profile tab first.")
-        return
 
     # ── Month + Year picker (free selection) ──────────────────
     from calendar import month_name as _month_name
@@ -420,348 +364,132 @@ def render_budget_section():
     share = lambda v: f"{v / total_income * 100:.0f}% of income" if total_income else ""
     ui.kpis([("Income", ui.money(total_income), "", ""),
              ("Expenses", ui.money(total_exp), share(total_exp), ""),
-             ("Fixed / variable", f"{fmt(total_fixed)} / {fmt(total_variable)}", "", ""),
+             ("Fixed", ui.money(total_fixed), "", ""), ("Variable", ui.money(total_variable), "", ""),
              ("Savings", ui.money(total_savings), share(total_savings), ""),
              ("Left over", ui.money(surplus), "Available to invest" if surplus >= 0 else "Spending more than income", "down" if surplus < 0 else "")])
 
-    # ── Per-person summary (if spouse) ───────────────────────
-    if has_spouse:
-        all_entries = income_e + fixed_e + variable_e + savings_e
-        self_total   = sum(e["amount"] for e in all_entries if e.get("owner","self") == "self")
-        spouse_total = sum(e["amount"] for e in all_entries if e.get("owner") == "spouse")
-        joint_total  = sum(e["amount"] for e in all_entries if e.get("owner") == "joint")
-        ui.bars([(self_name, self_total, ui.money(self_total), OWNER_COLORS["self"]),
-                 (spouse_name, spouse_total, ui.money(spouse_total), OWNER_COLORS["spouse"]),
-                 ("Joint", joint_total, ui.money(joint_total), OWNER_COLORS["joint"])])
-
-    # ── 4 Sections: Income, Fixed, Variable, Savings ─────────
-    t = ui.tabs(["Income", "Fixed expenses", "Variable expenses", "Savings"], "bud_tabs")
-    for tab, key, entries, options, label in ((t[0], "income", income_e, None, "income"), (t[1], "fixed", fixed_e, FIXED_EXPENSES, "fixed expense"),
-                                              (t[2], "variable", variable_e, VARIABLE_EXPENSES, "variable expense"), (t[3], "savings", savings_e, SAVINGS_TYPES, "saving")):
-        if tab.open:
-            render_entry_list(key, mk, entries, {}, "", self_name, spouse_name)
-            render_add_entry_form(key, mk, label_options=options, label_prefix=label)
+    names = all_owner_names(p)
+    rows = [{"Item": e.get("label", ""), "Kind": BUDGET_KINDS[k], "Amount": num(e.get("amount")), "Paid by": names.get(e.get("owner", "self"), names["self"]), "_id": f"{k}:{i}"}
+            for k in BUDGET_KINDS for i, e in enumerate(budget.get(k, []))]
+    if not rows:
+        st.caption("Start with your salary, rent or EMI, groceries and SIPs. Next month, copy it with one click.")
+    new = ui.edit_table(rows, {"Item": ui.col_text(width="medium"), "Kind": ui.col_pick(list(BUDGET_KINDS.values())), "Amount": ui.col_money(), "Paid by": ui.col_pick(list(names.values()))},
+                        key=f"budget_{mk}", view_kinds={"Amount": "money"})
+    if new is not None:
+        result, problem = apply_budget_rows(budget, new, names)
+        if problem:
+            st.error(problem); return
+        save_month_budget(mk, result)
+        ui.edited(f"budget_{mk}")
+        st.rerun()
 
 
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: ASSETS & NET WORTH (with owner tagging)
 # ═══════════════════════════════════════════════════════════════════
+
+_OWN = "Belongs to"
+
+def asset_rows(p):
+    """Every asset except stocks and funds, as editable rows. _id says where each is stored."""
+    names = all_owner_names(p)
+    def row(i, name, typ, owner, inv, val, mo=0, grams=None):
+        return {"Asset": name, "Type": typ, _OWN: names.get(owner, names["self"]), "Invested": num(inv) or None,
+                "Value today": num(val), "Added monthly": num(mo) or None, "Grams": grams, "_id": i}
+    out = []
+    if num(p.get("epf_balance")):
+        out.append(row("epf", "EPF", "EPF", p.get("epf_owner", "self"), p.get("epf_invested"), p["epf_balance"], num(p.get("epf_monthly")) + num(p.get("epf_employer"))))
+    if num(p.get("nps_balance")):
+        out.append(row("nps", "NPS", "NPS", p.get("nps_owner", "self"), p.get("nps_invested"), p["nps_balance"], p.get("nps_monthly")))
+    if p.get("include_spouse"):
+        for k, t in (("spouse_epf", "EPF"), ("spouse_nps", "NPS")):
+            if num(p.get(k)): out.append(row(k, t, t, "spouse", None, p[k]))
+    for i, x in enumerate(p.get("gold_list", [])):
+        out.append(row(f"gold:{i}", x.get("name") or x.get("type") or "Gold", "Gold", x.get("owner", "self"), x.get("invested"),
+                       num(x.get("grams")) * max(1, num(x.get("rate", 7500))), x.get("monthly"), num(x.get("grams"))))
+    for i, x in enumerate(p.get("re_list", [])):
+        out.append(row(f"re:{i}", x.get("name") or "Property", "Real Estate", x.get("owner", "joint"), x.get("purchased"), x.get("current", x.get("current_value")), x.get("monthly")))
+    for i, x in enumerate(p.get("asset_registry", [])):
+        out.append(row(f"reg:{i}", x.get("name", "Asset"), x.get("type", "Other"), x.get("owner", "self"), x.get("invested"), x.get("value"), x.get("monthly")))
+    return out
+
+def apply_asset_rows(p, rows):
+    """(updated profile, problem). Details the table doesn't show (rent, FD rate, tenure…) are kept."""
+    names = all_owner_names(p); owner_of = {v: k for k, v in names.items()}
+    before = {r["_id"]: r for r in asset_rows(p)}
+    new = {**p, "gold_list": [], "re_list": [], "asset_registry": []}
+    seen = set()
+    for n, r in enumerate(rows, 1):
+        i, was = r.get("_id"), before.get(r.get("_id"), {})
+        name, val, inv, mo, grams = str(r.get("Asset") or "").strip(), num(r.get("Value today")), num(r.get("Invested")), num(r.get("Added monthly")), num(r.get("Grams"))
+        typ, own = r.get("Type") or "Other", owner_of.get(r.get(_OWN), "self")
+        if not name and not val and not inv and not grams:
+            continue                                   # an untouched empty row
+        if not name:
+            return None, f"Row {n} needs a name."
+        kind, _, k = str(i or "").partition(":")
+        spouse_row = kind in ("spouse_epf", "spouse_nps")
+        if was and (typ != was["Type"] or (spouse_row and (own != "spouse" or inv or mo))):
+            kind = ""                                  # no longer fits where it was stored: becomes a general asset
+        if kind == "gold" and grams and grams != num(was.get("Grams")) and val == was["Value today"]:
+            val = grams * max(1, num(p["gold_list"][int(k)].get("rate", 7500)))      # weight changed, price per gram didn't
+        if not val:
+            return None, f"{name} needs a value for today."
+        if kind in ("epf", "nps"):
+            seen.add(kind)
+            new.update({f"{kind}_balance": val, f"{kind}_invested": inv, f"{kind}_owner": own})
+            if kind == "nps":
+                new["nps_monthly"] = mo
+            elif mo != num(was["Added monthly"]):
+                employer = min(num(p.get("epf_employer")), mo)
+                new.update(epf_employer=employer, epf_monthly=mo - employer)
+        elif spouse_row and kind:
+            seen.add(kind); new[kind] = val
+        elif kind == "re":
+            new["re_list"].append({**p["re_list"][int(k)], "name": name, "current": val, "purchased": inv, "monthly": mo, "owner": own})
+        elif typ == "Gold" and grams and kind in ("", "gold"):
+            old = p["gold_list"][int(k)] if kind == "gold" else {"type": name}
+            new["gold_list"].append({**old, "name": name, "grams": grams, "rate": val / grams, "invested": inv, "monthly": mo, "owner": own})
+        else:
+            old = p["asset_registry"][int(k)] if kind == "reg" else {}
+            new["asset_registry"].append({**old, "name": name, "type": typ, "value": val, "invested": inv, "monthly": mo, "owner": own})
+    for k in ("epf", "nps"):
+        if k in before and k not in seen:
+            new.update({f"{k}_balance": 0, f"{k}_monthly": 0, f"{k}_invested": 0})
+            if k == "epf": new["epf_employer"] = 0
+    for k in ("spouse_epf", "spouse_nps"):
+        if k in before and k not in seen: new[k] = 0
+    return new, None
+
 def render_assets_section():
-    sec_header("Assets")
     p = get_profile()
-    self_name   = p.get("self_name","Self")
-    spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
-    has_spouse  = bool(p.get("include_spouse"))
-
-    assets = get_assets()
-
-    # ── Add asset form ─────────────────────────────────────────
-    with st.expander("Add Asset", expanded=not assets):
-        ac1,ac2,ac3 = st.columns(3)
-        with ac1: a_name = st.text_input("Asset name", placeholder="e.g. SBI FD, PPF Account", key="fa_a_name")
-        with ac2: a_type = st.selectbox("Type", ASSET_TYPES, key="fa_a_type")
-        with ac3: a_val  = st.number_input("Current Value (₹)", 0, 1000000000, 0, 10000, key="fa_a_val")
-        ac4,ac5,ac6 = st.columns(3)
-        with ac4: a_inv  = st.number_input("Amount Invested (₹)", 0, 1000000000, 0, 10000, key="fa_a_inv")
-        with ac5: a_mo   = st.number_input("Monthly Addition (₹)", 0, 1000000, 0, 500, key="fa_a_mo",
-                                            help="Monthly SIP/contribution — used for projections")
-        with ac6:
-            OWNER_OPTS = {self_name: "self"}
-            if has_spouse: OWNER_OPTS[spouse_name] = "spouse"
-            OWNER_OPTS["Joint"] = "joint"
-            a_owner_lbl = st.selectbox("Belongs to", list(OWNER_OPTS.keys()), key="fa_a_owner")
-            a_owner_val = OWNER_OPTS[a_owner_lbl]
-        if st.button("Add Asset", key="fa_a_add", type="primary"):
-            if a_name and a_val > 0:
-                assets.append({"name": a_name, "type": a_type, "value": a_val,
-                                "invested": a_inv, "monthly": a_mo, "owner": a_owner_val})
-                save_assets(assets)
-                st.success(f"Added {a_name}")
+    nw, names = net_worth_summary(p), all_owner_names(p)
+    deposits = sum(num(a.get("value")) for a in nw["assets"] if a.get("_legacy") and a.get("type") == "FD / RD")
+    ui.kpis([("Total assets", ui.money(nw["gross"]), "", ""), ("Stocks", ui.money(nw["stocks"]), "From Portfolio", ""), ("Mutual funds", ui.money(nw["mf"]), "From Portfolio", ""), ("FDs and RDs", ui.money(deposits), "From the FD & RD tab", "")]
+            + [("Everything else", ui.money(nw["wealth"] - deposits), "The table below", "")])
+    ui.section("Everything else", "EPF, PPF, NPS, gold, property and more")
+    rows = ui.edit_table(asset_rows(p), {
+        "Asset": ui.col_text(width="medium"), "Type": ui.col_pick(ASSET_TYPES), _OWN: ui.col_pick(list(names.values())),
+        "Invested": ui.col_money(), "Value today": ui.col_money(), "Added monthly": ui.col_money(help="Used for projections"),
+        "Grams": ui.col_num(help="Gold only")}, key="assets", view_kinds={"Invested": "money", "Value today": "money", "Added monthly": "money", "Grams": "qty"})
+    if rows is not None:
+        new, problem = apply_asset_rows(p, rows)
+        if problem:
+            st.error(problem); return
+        st.session_state.fa_profile = new
+        if fa_save(): ui.edited("assets")
+        st.rerun()
+    if p.get("gold_list"):
+        from equitex.market import gold_per_gram
+        g = gold_per_gram()
+        if g:
+            a, b = st.columns([4, 1.4], vertical_alignment="center")
+            a.caption(f"Gold today: about ₹{g:,.0f} a gram for 24K, estimated from the world price with 15% import duty, before GST. Jewellery is valued as 22K.")
+            if b.button("Use for my gold", key="gold_now", icon=":material/refresh:", width="stretch"):
+                for x in p["gold_list"]:
+                    x["rate"] = round(g * (22 / 24 if "jewel" in f"{x.get('type')} {x.get('name')}".lower() else 1), 2)
+                if fa_save(): ui.edited("assets")
                 st.rerun()
-
-    # ── Also import assets from existing module (Stocks/MF/EPF/NPS) ──
-    legacy_assets = _build_legacy_assets(p)
-
-    all_display = legacy_assets + assets
-    if not all_display:
-        st.info("No assets yet. Use the form above to add your first asset.")
-        return
-
-    names = {"self": self_name, "spouse": spouse_name or "Spouse", "joint": "Joint"}
-    by_owner = {k: sum(num(a.get("value")) for a in all_display if a.get("owner", "self") == k) for k in names}
-    ui.kpis([("Total assets", ui.money(sum(by_owner.values())), "", "")] +
-            [(names[k], ui.money(v), "", "") for k, v in by_owner.items() if v or k == "self"])
-    total = sum(by_owner.values()) or 1
-    ui.table([{"Asset": a.get("name", "Asset"), "Type": a.get("type", ""), "Owner": names.get(a.get("owner", "self"), ""),
-               "Invested": num(a.get("invested")) or None, "Value": num(a.get("value")),
-               "Gain": num(a.get("value")) - num(a.get("invested")) if num(a.get("invested")) else None, "Share": num(a.get("value")) / total * 100,
-               "Edited in": "Below" if a.get("_legacy") and a.get("type") not in ("Stocks", "Mutual Fund") else "Portfolio" if a.get("_legacy") else "Here"} for a in all_display],
-             {"Invested": "money", "Value": "money", "Gain": "gain", "Share": "pct"}, key="asset_table")
-    if not assets:
-        return
-    with st.expander("Edit or remove an asset"):
-        i = st.selectbox("Asset", range(len(assets)), format_func=lambda k: f"{assets[k].get('name')} · {assets[k].get('type')}", key="ea_sel")
-        a = assets[i]
-        c1, c2, c3 = st.columns(3)
-        with c1: name = st.text_input("Name", value=a.get("name", ""), key=f"e_name_{i}")
-        with c2: typ = st.selectbox("Type", ASSET_TYPES, index=ASSET_TYPES.index(a["type"]) if a.get("type") in ASSET_TYPES else 0, key=f"e_type_{i}")
-        with c3: value = st.number_input("Current value (₹)", 0, 1000000000, int(num(a.get("value"))), 10000, key=f"e_val_{i}")
-        c4, c5, c6 = st.columns(3)
-        with c4: inv = st.number_input("Amount invested (₹)", 0, 1000000000, int(num(a.get("invested"))), 10000, key=f"e_inv_{i}")
-        with c5: mo = st.number_input("Monthly addition (₹)", 0, 1000000, int(num(a.get("monthly"))), 500, key=f"e_mo_{i}")
-        owners = ["self"] + (["spouse"] if has_spouse else []) + ["joint"]
-        with c6: own = st.selectbox("Belongs to", owners, index=owners.index(a.get("owner")) if a.get("owner") in owners else 0,
-                                    format_func=names.get, key=f"e_owner_{i}")
-        s1, s2, _ = st.columns([1, 1, 4])
-        if s1.button("Save", key=f"save_asset_{i}", type="primary", width="stretch"):
-            assets[i] = {**a, "name": name, "type": typ, "value": value, "invested": inv, "monthly": mo, "owner": own}
-            save_assets(assets); st.rerun()
-        if s2.button("Remove", key=f"del_asset_{i}", width="stretch"):
-            assets.pop(i); save_assets(assets); st.rerun()
-
-def render_wealth_holdings_section():
-    """Direct edit forms for EPF, NPS, Gold, FDs, and Real Estate — the
-    categories that previously could ONLY be set via a one-time Excel
-    Template import, with no way to update them afterward."""
-    sec_header("Retirement, gold, deposits and property")
-    p = get_profile()
-    self_name   = p.get("self_name","Self")
-    spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
-    has_spouse  = bool(p.get("include_spouse"))
-    OWNER_BASE  = {self_name: "self"}
-    if has_spouse: OWNER_BASE[spouse_name] = "spouse"
-    OWNER_BASE["Joint"] = "joint"
-
-    htabs = ui.tabs(["EPF and NPS", "Gold", "Fixed deposits", "Property"], "wh_tabs")
-
-    # ══════════════════════ EPF & NPS ══════════════════════
-    if htabs[0].open:
-        st.markdown("**EPF**")
-        c1,c2,c3 = st.columns(3)
-        with c1: epf_bal = st.number_input("EPF Balance (₹)", 0, 100000000, int(_flt(p.get("epf_balance",0))), 10000, key="wh_epf_bal")
-        with c2: epf_mo  = st.number_input("Your Monthly Contribution (₹)", 0, 1000000, int(_flt(p.get("epf_monthly",0))), 500, key="wh_epf_mo")
-        with c3: epf_emp = st.number_input("Employer Monthly Contribution (₹)", 0, 1000000, int(_flt(p.get("epf_employer",0))), 500, key="wh_epf_emp")
-        sp_epf = p.get("spouse_epf",0)
-        if has_spouse:
-            sp_epf = st.number_input(f"{spouse_name}'s EPF Balance (₹)", 0, 100000000, int(_flt(p.get("spouse_epf",0))), 10000, key="wh_sp_epf")
-
-        st.markdown("**NPS**")
-        n1,n2 = st.columns(2)
-        with n1: nps_bal = st.number_input("NPS Balance (₹)", 0, 100000000, int(_flt(p.get("nps_balance",0))), 10000, key="wh_nps_bal")
-        with n2: nps_mo  = st.number_input("Monthly NPS Contribution (₹)", 0, 1000000, int(_flt(p.get("nps_monthly",0))), 500, key="wh_nps_mo")
-        sp_nps = p.get("spouse_nps",0)
-        if has_spouse:
-            sp_nps = st.number_input(f"{spouse_name}'s NPS Balance (₹)", 0, 100000000, int(_flt(p.get("spouse_nps",0))), 10000, key="wh_sp_nps")
-
-        if st.button("Save EPF & NPS", key="wh_save_epf_nps", type="primary"):
-            p.update({"epf_balance":epf_bal, "epf_monthly":epf_mo, "epf_employer":epf_emp, "spouse_epf":sp_epf,
-                      "nps_balance":nps_bal, "nps_monthly":nps_mo, "spouse_nps":sp_nps})
-            st.session_state.fa_profile = p
-            fa_save()
-            st.success("EPF & NPS updated")
-            st.rerun()
-
-    # ══════════════════════ GOLD ══════════════════════
-    if htabs[1].open:
-        gold_list = p.get("gold_list", [])
-        with st.expander("Add Gold Holding", expanded=not gold_list):
-            gc1,gc2,gc3 = st.columns(3)
-            with gc1: g_type = st.selectbox("Type", ["Physical Jewellery","Coins/Bars","Digital Gold","SGB (Sovereign Gold Bond)"], key="wh_g_type")
-            with gc2: g_grams = st.number_input("Grams", 0.0, 100000.0, 0.0, 1.0, key="wh_g_grams")
-            with gc3: g_rate = st.number_input("Rate per gram (₹)", 0, 100000, 7500, 100, key="wh_g_rate")
-            gc4,gc5 = st.columns(2)
-            with gc4: g_inv = st.number_input("Amount Invested (₹)", 0, 100000000, 0, 1000, key="wh_g_inv")
-            with gc5: g_owner_lbl = st.selectbox("Belongs to", list(OWNER_BASE.keys()), key="wh_g_owner")
-            if st.button("Add Gold", key="wh_add_gold", type="primary"):
-                if g_grams > 0:
-                    gold_list.append({"type":g_type, "grams":g_grams, "rate":g_rate, "invested":g_inv,
-                                       "owner":OWNER_BASE[g_owner_lbl], "sgb_units":0, "sgb_issue_price":0})
-                    p["gold_list"] = gold_list
-                    st.session_state.fa_profile = p; fa_save()
-                    st.success("Added"); st.rerun()
-
-        for i, g in enumerate(gold_list):
-            ek = f"wh_edit_gold_{i}"
-            gval = _flt(g.get("grams",0)) * max(1,_flt(g.get("rate",7500)))
-            if st.session_state.get(ek):
-                with st.container():
-                    with st.container(border=True):
-                        ec1,ec2,ec3 = st.columns(3)
-                        with ec1: e_type = st.selectbox("Type", ["Physical Jewellery","Coins/Bars","Digital Gold","SGB (Sovereign Gold Bond)"],
-                                                         index=["Physical Jewellery","Coins/Bars","Digital Gold","SGB (Sovereign Gold Bond)"].index(g.get("type","Physical Jewellery")) if g.get("type") in ["Physical Jewellery","Coins/Bars","Digital Gold","SGB (Sovereign Gold Bond)"] else 0,
-                                                         key=f"wh_ge_type_{i}")
-                        with ec2: e_grams = st.number_input("Grams", 0.0, 100000.0, float(g.get("grams",0)), 1.0, key=f"wh_ge_grams_{i}")
-                        with ec3: e_rate = st.number_input("Rate per gram (₹)", 0, 100000, int(_flt(g.get("rate",7500))), 100, key=f"wh_ge_rate_{i}")
-                        ec4,ec5 = st.columns(2)
-                        with ec4: e_inv = st.number_input("Amount Invested (₹)", 0, 100000000, int(_flt(g.get("invested",0))), 1000, key=f"wh_ge_inv_{i}")
-                        with ec5:
-                            cur_lbl = {v:k for k,v in OWNER_BASE.items()}.get(g.get("owner","self"), self_name)
-                            e_owner_lbl = st.selectbox("Belongs to", list(OWNER_BASE.keys()),
-                                                        index=list(OWNER_BASE.keys()).index(cur_lbl) if cur_lbl in OWNER_BASE else 0,
-                                                        key=f"wh_ge_owner_{i}")
-                        sv1,sv2,_ = st.columns([1,1,4])
-                        with sv1:
-                            if st.button("Save", key=f"wh_gsave_{i}", type="primary"):
-                                gold_list[i] = {"type":e_type,"grams":e_grams,"rate":e_rate,"invested":e_inv,
-                                                 "owner":OWNER_BASE[e_owner_lbl],"sgb_units":g.get("sgb_units",0),"sgb_issue_price":g.get("sgb_issue_price",0)}
-                                p["gold_list"] = gold_list
-                                st.session_state.fa_profile = p; fa_save()
-                                st.session_state[ek] = False
-                                st.success("Updated"); st.rerun()
-                        with sv2:
-                            if st.button("Cancel", key=f"wh_gcancel_{i}"):
-                                st.session_state[ek] = False; st.rerun()
-            else:
-                r1, r2, r3 = st.columns([6,1,1])
-                with r1:
-                    st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:9px 14px;
-                        background:var(--bg-card);border:1px solid var(--border);border-radius:6px;margin-bottom:4px;">
-                        <div style="flex:2;font-size:13px;">{_html.escape(str(g.get('type','Gold')))} — {g.get('grams',0)}g</div>
-                        <div style="flex:1;text-align:right;font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(gval)}</div>
-                    </div>""", unsafe_allow_html=True)
-                with r2:
-                    if st.button(":material/edit:", key=f"wh_gedit_{i}", help="Edit"):
-                        st.session_state[ek] = True; st.rerun()
-                with r3:
-                    if st.button(":material/delete:", key=f"wh_gdel_{i}", help="Delete"):
-                        gold_list.pop(i); p["gold_list"]=gold_list
-                        st.session_state.fa_profile=p; fa_save(); st.rerun()
-
-    # ══════════════════════ FIXED DEPOSITS ══════════════════════
-    if htabs[2].open:
-        fd_list = p.get("fd_list", [])
-        with st.expander("Add Fixed Deposit", expanded=not fd_list):
-            fc1,fc2,fc3,fc4,fc5 = st.columns(5)
-            with fc1: f_bank = st.text_input("Bank", key="wh_f_bank")
-            with fc2: f_amt  = st.number_input("Amount (₹)", 0, 100000000, 0, 10000, key="wh_f_amt")
-            with fc3: f_rate = st.number_input("Interest Rate (%)", 0.0, 20.0, 7.0, 0.1, key="wh_f_rate")
-            with fc4: f_mo   = st.number_input("Tenure (months)", 0, 360, 12, 1, key="wh_f_mo")
-            with fc5: f_owner_lbl = st.selectbox("Belongs to", list(OWNER_BASE.keys()), key="wh_f_owner")
-            if st.button("Add FD", key="wh_add_fd", type="primary"):
-                if f_amt > 0:
-                    fd_list.append({"bank":f_bank or "Bank", "type":"FD", "amount":f_amt, "rate":f_rate, "months":f_mo,
-                                    "owner":OWNER_BASE[f_owner_lbl]})
-                    p["fd_list"] = fd_list
-                    st.session_state.fa_profile = p; fa_save()
-                    st.success("Added"); st.rerun()
-
-        for i, f in enumerate(fd_list):
-            ek = f"wh_edit_fd_{i}"
-            if st.session_state.get(ek):
-                with st.container():
-                    with st.container(border=True):
-                        ec1,ec2,ec3,ec4,ec5 = st.columns(5)
-                        with ec1: e_bank = st.text_input("Bank", value=f.get("bank",""), key=f"wh_fe_bank_{i}")
-                        with ec2: e_amt  = st.number_input("Amount (₹)", 0, 100000000, int(_flt(f.get("amount",0))), 10000, key=f"wh_fe_amt_{i}")
-                        with ec3: e_rate = st.number_input("Interest Rate (%)", 0.0, 20.0, float(f.get("rate",7.0)), 0.1, key=f"wh_fe_rate_{i}")
-                        with ec4: e_mo   = st.number_input("Tenure (months)", 0, 360, int(f.get("months",12)), 1, key=f"wh_fe_mo_{i}")
-                        with ec5:
-                            owners = list(OWNER_BASE.values())
-                            e_owner_lbl = st.selectbox("Belongs to", list(OWNER_BASE.keys()),
-                                index=owners.index(f.get("owner","self")) if f.get("owner","self") in owners else 0,
-                                key=f"wh_fe_owner_{i}")
-                        sv1,sv2,_ = st.columns([1,1,4])
-                        with sv1:
-                            if st.button("Save", key=f"wh_fsave_{i}", type="primary"):
-                                fd_list[i] = {"bank":e_bank,"type":"FD","amount":e_amt,"rate":e_rate,"months":e_mo,
-                                              "owner":OWNER_BASE[e_owner_lbl]}
-                                p["fd_list"] = fd_list
-                                st.session_state.fa_profile = p; fa_save()
-                                st.session_state[ek] = False
-                                st.success("Updated"); st.rerun()
-                        with sv2:
-                            if st.button("Cancel", key=f"wh_fcancel_{i}"):
-                                st.session_state[ek] = False; st.rerun()
-            else:
-                r1, r2, r3 = st.columns([6,1,1])
-                with r1:
-                    st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:9px 14px;
-                        background:var(--bg-card);border:1px solid var(--border);border-radius:6px;margin-bottom:4px;">
-                        <div style="flex:2;font-size:13px;">FD — {_html.escape(str(f.get('bank','Bank')))} ({f.get('rate',0)}%)</div>
-                        <div style="flex:1;text-align:right;font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(f.get('amount',0))}</div>
-                    </div>""", unsafe_allow_html=True)
-                with r2:
-                    if st.button(":material/edit:", key=f"wh_fedit_{i}", help="Edit"):
-                        st.session_state[ek] = True; st.rerun()
-                with r3:
-                    if st.button(":material/delete:", key=f"wh_fdel_{i}", help="Delete"):
-                        fd_list.pop(i); p["fd_list"]=fd_list
-                        st.session_state.fa_profile=p; fa_save(); st.rerun()
-
-    # ══════════════════════ REAL ESTATE ══════════════════════
-    if htabs[3].open:
-        re_list = p.get("re_list", [])
-        with st.expander("Add Property", expanded=not re_list):
-            rc1,rc2 = st.columns(2)
-            with rc1: r_name = st.text_input("Property Name", placeholder="e.g. Home, Plot in Pune", key="wh_r_name")
-            with rc2:
-                RE_TYPES = ["Residential","Commercial","Plot/Land","Other"]
-                r_type = st.selectbox("Type", RE_TYPES, key="wh_r_type")
-            rc3,rc4,rc5 = st.columns(3)
-            with rc3: r_buy  = st.number_input("Purchase Price (₹)", 0, 1000000000, 0, 10000, key="wh_r_buy")
-            with rc4: r_cur  = st.number_input("Current Value (₹)", 0, 1000000000, 0, 10000, key="wh_r_cur")
-            with rc5: r_rent = st.number_input("Monthly Rent Income (₹)", 0, 1000000, 0, 500, key="wh_r_rent")
-            rc6,rc7 = st.columns(2)
-            with rc6: r_loan = st.number_input("Outstanding Loan (₹)", 0, 1000000000, 0, 10000, key="wh_r_loan")
-            with rc7: r_owner_lbl = st.selectbox("Belongs to", list(OWNER_BASE.keys()), key="wh_r_owner")
-            if st.button("Add Property", key="wh_add_re", type="primary"):
-                if r_name and r_cur > 0:
-                    re_list.append({"name":r_name, "type":r_type, "purchased":r_buy, "current":r_cur,
-                                     "rent":r_rent, "loan":r_loan, "owner":OWNER_BASE[r_owner_lbl]})
-                    p["re_list"] = re_list
-                    st.session_state.fa_profile = p; fa_save()
-                    st.success("Added"); st.rerun()
-
-        for i, r in enumerate(re_list):
-            ek = f"wh_edit_re_{i}"
-            if st.session_state.get(ek):
-                with st.container():
-                    with st.container(border=True):
-                        ec1,ec2 = st.columns(2)
-                        with ec1: e_name = st.text_input("Property Name", value=r.get("name",""), key=f"wh_re_name_{i}")
-                        with ec2:
-                            RE_TYPES = ["Residential","Commercial","Plot/Land","Other"]
-                            e_type = st.selectbox("Type", RE_TYPES,
-                                                   index=RE_TYPES.index(r.get("type","Residential")) if r.get("type") in RE_TYPES else 0,
-                                                   key=f"wh_re_type_{i}")
-                        ec3,ec4,ec5 = st.columns(3)
-                        with ec3: e_buy  = st.number_input("Purchase Price (₹)", 0, 1000000000, int(_flt(r.get("purchased",0))), 10000, key=f"wh_re_buy_{i}")
-                        with ec4: e_cur  = st.number_input("Current Value (₹)", 0, 1000000000, int(_flt(r.get("current",0))), 10000, key=f"wh_re_cur_{i}")
-                        with ec5: e_rent = st.number_input("Monthly Rent Income (₹)", 0, 1000000, int(_flt(r.get("rent",0))), 500, key=f"wh_re_rent_{i}")
-                        ec6,ec7 = st.columns(2)
-                        with ec6: e_loan = st.number_input("Outstanding Loan (₹)", 0, 1000000000, int(_flt(r.get("loan",0))), 10000, key=f"wh_re_loan_{i}")
-                        with ec7:
-                            cur_lbl = {v:k for k,v in OWNER_BASE.items()}.get(r.get("owner","joint"), "Joint")
-                            e_owner_lbl = st.selectbox("Belongs to", list(OWNER_BASE.keys()),
-                                                        index=list(OWNER_BASE.keys()).index(cur_lbl) if cur_lbl in OWNER_BASE else 0,
-                                                        key=f"wh_re_owner_{i}")
-                        sv1,sv2,_ = st.columns([1,1,4])
-                        with sv1:
-                            if st.button("Save", key=f"wh_resave_{i}", type="primary"):
-                                re_list[i] = {"name":e_name,"type":e_type,"purchased":e_buy,"current":e_cur,
-                                              "rent":e_rent,"loan":e_loan,"owner":OWNER_BASE[e_owner_lbl]}
-                                p["re_list"] = re_list
-                                st.session_state.fa_profile = p; fa_save()
-                                st.session_state[ek] = False
-                                st.success("Updated"); st.rerun()
-                        with sv2:
-                            if st.button("Cancel", key=f"wh_recancel_{i}"):
-                                st.session_state[ek] = False; st.rerun()
-            else:
-                r1c, r2c, r3c = st.columns([6,1,1])
-                with r1c:
-                    st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;padding:9px 14px;
-                        background:var(--bg-card);border:1px solid var(--border);border-radius:6px;margin-bottom:4px;">
-                        <div style="flex:2;font-size:13px;">{_html.escape(str(r.get('name','Property')))} ({_html.escape(str(r.get('type','Residential')))})</div>
-                        <div style="flex:1;text-align:right;font-size:13px;font-weight:600;color:var(--accent-gold);">{fmt(r.get('current',0))}</div>
-                    </div>""", unsafe_allow_html=True)
-                with r2c:
-                    if st.button(":material/edit:", key=f"wh_redit_{i}", help="Edit"):
-                        st.session_state[ek] = True; st.rerun()
-                with r3c:
-                    if st.button(":material/delete:", key=f"wh_rdel_{i}", help="Delete"):
-                        re_list.pop(i); p["re_list"]=re_list
-                        st.session_state.fa_profile=p; fa_save(); st.rerun()
 
 
 def current_portfolios():
@@ -781,6 +509,16 @@ def current_funds(p):
         funds = []
     return funds or p.get("mf_list", [])
 
+def portfolio_owner(p, pf):
+    return pf.get("owner") or owner_key(p, pf.get("holder"), p.get("stock_owner", "self"))
+
+def fund_owner(p, f):
+    return p.get("mf_owner", "self") if f.get("_account_id", "manual") == "manual" else account_owner(p, f.get("_account_name"), f.get("_relation"), f.get("_owner"))
+
+def all_owner_names(p):
+    """Owner names including people who only own stocks or funds."""
+    return owner_names(p, [portfolio_owner(p, x) for x in current_portfolios()] + [fund_owner(p, x) for x in current_funds(p)])
+
 def _build_legacy_assets(p):
     """Every asset held elsewhere in the app, as rows for the asset list."""
     assets = []
@@ -788,30 +526,40 @@ def _build_legacy_assets(p):
         if value > 0:
             assets.append({"name": name, "type": typ, "value": value, "invested": invested,
                            "monthly": monthly, "owner": owner, "_legacy": True})
-    stocks = [s for pf in current_portfolios() for s in pf.get("stocks", [])]
-    if stocks:
-        add("Equity Portfolio (Stocks)", "Stocks", sum(holding_value(s) for s in stocks),
-            sum(num(s.get("invested")) for s in stocks), owner=p.get("stock_owner", "self"))
-    else:
-        add("Stocks (from template)", "Stocks", num(p.get("stock_value")), owner=p.get("stock_owner", "self"))
-    funds = current_funds(p)
-    add("Mutual Fund Portfolio", "Mutual Fund", sum(fund_value(m) for m in funds),
-        sum(num(m.get("invested")) for m in funds), sum(num(m.get("sip")) for m in funds), p.get("mf_owner", "self"))
+    def by_owner(label, typ, items):
+        """items: (owner, value, invested, monthly) → one row per owner"""
+        sums = {}
+        for o, *v in items: sums[o] = [a + b for a, b in zip(sums.get(o, (0, 0, 0)), v)]
+        names = owner_names(p, sums)
+        for o, v in sums.items(): add(label if len(sums) == 1 else f"{label} — {names[o]}", typ, *v, owner=o)
+    pfs = [pf for pf in current_portfolios() if pf.get("stocks")]
+    by_owner("Stocks", "Stocks", [(portfolio_owner(p, pf), sum(holding_value(s) for s in pf["stocks"]), sum(num(s.get("invested")) for s in pf["stocks"]), 0) for pf in pfs]
+             or [(p.get("stock_owner", "self"), num(p.get("stock_value")), 0, 0)])
+    by_owner("Mutual funds", "Mutual Fund", [(fund_owner(p, m), fund_value(m), num(m.get("invested")), num(m.get("sip"))) for m in current_funds(p)])
     epf, nps = num(p.get("epf_balance")), num(p.get("nps_balance"))
-    add("EPF / PF", "EPF", epf, epf, num(p.get("epf_monthly")) + num(p.get("epf_employer")), p.get("epf_owner", "self"))
-    add("NPS", "NPS", nps, nps, num(p.get("nps_monthly")), p.get("nps_owner", "self"))
+    add("EPF / PF", "EPF", epf, num(p.get("epf_invested")) or epf, num(p.get("epf_monthly")) + num(p.get("epf_employer")), p.get("epf_owner", "self"))
+    add("NPS", "NPS", nps, num(p.get("nps_invested")) or nps, num(p.get("nps_monthly")), p.get("nps_owner", "self"))
     if p.get("include_spouse"):
         sp, sepf, snps = p.get("spouse_name") or "Spouse", num(p.get("spouse_epf")), num(p.get("spouse_nps"))
         add(f"EPF — {sp}", "EPF", sepf, sepf, owner="spouse")
         add(f"NPS — {sp}", "NPS", snps, snps, owner="spouse")
-    for fd in p.get("fd_list", []):
-        add(f"FD — {fd.get('bank', 'Bank')}", "FD / RD", num(fd.get("amount")), num(fd.get("amount")), owner=fd.get("owner", "self"))
+    groups = {}
+    for fd in p.get("fd_list", []):                # one line per account, not one per FD
+        if fd.get("count") is not False:
+            g = groups.setdefault((fd.get("account") or fd.get("bank") or "Bank", deposit_owner(p, fd)), [0, 0])
+            g[0] += fd_values(fd)["now"]; g[1] += num(fd.get("amount"))
+    for (name, owner), (value, put_in) in groups.items():
+        add(f"FD — {name}", "FD / RD", value, put_in, owner=owner)
+    for r in p.get("rd_list", []):
+        if r.get("count") is not False:
+            v = rd_values(r)
+            add(f"RD — {r.get('name', 'RD')}", "FD / RD", v["now"], v["deposited"], owner=deposit_owner(p, r))
     for g in p.get("gold_list", []):
-        add(f"Gold — {g.get('type', 'Physical')}", "Gold", num(g.get("grams")) * max(1, num(g.get("rate", 7500))),
-            num(g.get("invested")), owner=g.get("owner", "self"))
+        add(g.get("name") or f"Gold — {g.get('type', 'Physical')}", "Gold", num(g.get("grams")) * max(1, num(g.get("rate", 7500))),
+            num(g.get("invested")), num(g.get("monthly")), g.get("owner", "self"))
     for r in p.get("re_list", []):
         add(r.get("name", "Property"), "Real Estate", num(r.get("current", r.get("current_value"))),
-            num(r.get("purchased")), owner=r.get("owner", "joint"))
+            num(r.get("purchased")), num(r.get("monthly")), r.get("owner", "joint"))
     return assets
 
 def net_worth_summary(p):
@@ -826,6 +574,18 @@ def net_worth_summary(p):
             "stocks": stock_val, "mf": mf_val, "wealth": gross - stock_val - mf_val,
             "unpriced": sum(1 for s in stocks if not has_price(s))}
 
+def record_net_worth(net):
+    """One figure a day, so the dashboard can show growth over time."""
+    p, today = get_profile(), datetime.now().strftime("%Y-%m-%d")
+    h = p.setdefault("nw_history", {})
+    first_today = today not in h
+    h[today] = round(net)
+    if first_today:
+        for d in sorted(h)[:-1500]: del h[d]
+        from equitex.store import save_finance_profile
+        save_finance_profile(p, quiet=True)
+    return sorted(h.items())
+
 def avg_monthly_expenses(p):
     """Average of the months that have expenses; the old template figure otherwise."""
     months = [sum(num(e.get("amount")) for sec in ("fixed", "variable") for e in b.get(sec, []))
@@ -838,191 +598,172 @@ def avg_monthly_expenses(p):
 # ═══════════════════════════════════════════════════════════════════
 def render_family_dashboard():
     p = get_profile()
-    self_name   = p.get("self_name","Self")
-    spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
-    has_spouse  = bool(p.get("include_spouse"))
-
-    if not p.get("self_name"):
-        st.info("Fill in the Profile tab first.")
-        return
-
     mk = st.session_state.get("fa_budget_month", current_month_key())
-    budget = get_month_budget(mk)
-    nw = net_worth_summary(p)
-    all_assets = nw["assets"]
-
-    # Compute asset totals per owner
-    self_assets   = [a for a in all_assets if a.get("owner","self") == "self"]
-    spouse_assets = [a for a in all_assets if a.get("owner") == "spouse"]
-    joint_assets  = [a for a in all_assets if a.get("owner") == "joint"]
-    self_nw   = sum(_flt(a.get("value",0)) for a in self_assets)
-    spouse_nw = sum(_flt(a.get("value",0)) for a in spouse_assets)
-    joint_val = sum(_flt(a.get("value",0)) for a in joint_assets)
-    total_nw  = self_nw + spouse_nw + joint_val
-
-    # Budget totals for current month
-    _, total_exp, total_sav, _, _, _ = _budget_summary(budget)
-    self_inc   = sum(e["amount"] for e in budget.get("income",[]) if e.get("owner","self") == "self")
-    spouse_inc = sum(e["amount"] for e in budget.get("income",[]) if e.get("owner") == "spouse")
-    self_exp   = sum(e["amount"] for e in (budget.get("fixed",[])+budget.get("variable",[])) if e.get("owner","self") == "self")
-    spouse_exp = sum(e["amount"] for e in (budget.get("fixed",[])+budget.get("variable",[])) if e.get("owner") == "spouse")
-    self_sav   = sum(e["amount"] for e in budget.get("savings",[]) if e.get("owner","self") == "self")
-    spouse_sav = sum(e["amount"] for e in budget.get("savings",[]) if e.get("owner") == "spouse")
-    total_inc  = _budget_summary(budget)[0]       # includes joint income
-    def _loans_of(owner):
-        return sum(num(l.get("outstanding")) for l in p.get("loan_list", []) if l.get("owner", "self") == owner)
-
-    sr = total_sav / total_inc * 100 if total_inc else None
-    ui.kpis([("Family net worth", fmt(nw["net"]), f"Assets {fmt(nw['gross'])} · Loans {fmt(nw['loans'])}", ""),
-             ("Combined income", fmt(total_inc), month_label(mk), ""), ("Expenses", fmt(total_exp), "", ""), ("Savings", fmt(total_sav), "", ""),
-             ("Savings rate", ui.pct(sr, False) if sr is not None else "—", "20% is a common target", "")])
-    d = ui.tabs(["Who owns what", "One person", "By asset type"], "fam_tabs")
-
-    if d[0].open:
-        ui.bars([(self_name, self_nw, fmt(self_nw), OWNER_COLORS["self"])] +
-                ([(spouse_name, spouse_nw, fmt(spouse_nw), OWNER_COLORS["spouse"])] if has_spouse else []) +
-                [("Joint", joint_val, fmt(joint_val), OWNER_COLORS["joint"])], scale=total_nw)
-        # Loans
-        loans = p.get("loan_list",[])
-        total_debt = sum(_flt(l.get("outstanding",0)) for l in loans)
-        total_emi  = sum(_flt(l.get("emi",0)) for l in loans)
-        if total_debt > 0:
-            ui.kpis([("Loans", fmt(total_debt), f"{len(loans)} loan(s)", ""), ("Monthly EMI", fmt(total_emi), "", "")])
-
-    if d[1].open:
-        # Individual toggle
-        persons = [self_name]
-        if has_spouse: persons.append(spouse_name)
-        sel_person = st.radio("View profile for", persons, horizontal=True, key="fam_person_sel")
-        is_self = (sel_person == self_name)
-        owner_key = "self" if is_self else "spouse"
-
-        p_income  = self_inc   if is_self else spouse_inc
-        p_expense = self_exp   if is_self else spouse_exp
-        p_savings = self_sav   if is_self else spouse_sav
-        p_surplus = p_income - p_expense - p_savings
-        p_nw      = self_nw   if is_self else spouse_nw
-        p_assets  = self_assets if is_self else spouse_assets
-        # Add half of joint
-        p_nw_with_joint = p_nw + joint_val / 2 - _loans_of(owner_key) - _loans_of("joint") / 2
-
-        ui.kpis([("Personal net worth", fmt(p_nw_with_joint), "Includes half of joint assets, less loans", ""), ("Income", fmt(p_income), "", ""),
-                 ("Expenses", fmt(p_expense), "", ""), ("Savings", fmt(p_savings), "", ""), ("Left over", fmt(p_surplus), "", "down" if p_surplus < 0 else "")])
-        rows = [(a, 1) for a in p_assets] + [(a, .5) for a in joint_assets]
-        if rows:
-            ui.table([{"Asset": a.get("name", ""), "Type": a.get("type", ""), "Share": "Joint, half" if f < 1 else "Own", "Value": num(a.get("value")) * f} for a, f in rows],
-                     {"Value": "money"}, key="fam_assets")
-
-    if d[2].open:
-        if not all_assets:
-            ui.empty("No assets yet", "Add them on the Wealth page."); return
-        types = sorted({a.get("type", "Other") for a in all_assets})
-        fig = go.Figure()
-        for key, label in (("self", self_name), ("spouse", spouse_name), ("joint", "Joint")):
-            if key == "spouse" and not has_spouse: continue
-            fig.add_trace(go.Bar(name=label, x=types, y=[sum(num(a.get("value")) for a in all_assets if a.get("type", "Other") == t and a.get("owner", "self") == key) / 1e5 for t in types],
-                                 marker=dict(color=OWNER_COLORS[key], line=dict(color=ui.PANEL, width=1)), hovertemplate="₹%{y:.2f} L"))
-        fig.update_layout(barmode="stack"); fig.update_yaxes(title_text="₹ lakh", showticklabels=not ui.hidden())
-        if ui.hidden(): fig.update_traces(hoverinfo="skip", hovertemplate=None)
-        ui.plot(fig, key="fam_chart")
+    b, names = get_month_budget(mk), all_owner_names(p)
+    total = lambda kinds, o: sum(num(e.get("amount")) for k in kinds for e in b.get(k, []) if (e.get("owner") or "self") == o)
+    rows = [{"Person": n, "Income": total(["income"], o), "Expenses": total(["fixed", "variable"], o), "Savings": total(["savings"], o)} for o, n in names.items()]
+    rows = [{**r, "Left over": r["Income"] - r["Expenses"] - r["Savings"]} for r in rows if r["Income"] or r["Expenses"] or r["Savings"]]
+    ui.section("Who earns and who pays", month_label(mk))
+    if not rows:
+        ui.empty("Nothing entered for this month", "Fill in the monthly budget first."); return
+    ui.table(rows, {k: "gain" if k == "Left over" else "money" for k in ("Income", "Expenses", "Savings", "Left over")}, key="fam_budget")
 
 
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: LIABILITIES (preserved from original)
 # ═══════════════════════════════════════════════════════════════════
-def render_liabilities_section():
-    sec_header("Loans")
+LOAN_TYPES = ["Home Loan", "Car Loan", "Personal Loan", "Education Loan", "Credit Card", "Other"]
+
+def apply_loan_rows(p, rows):
+    owner_of, out = {v: k for k, v in all_owner_names(p).items()}, []
+    for n, r in enumerate(rows, 1):
+        name, bal = str(r.get("Loan") or "").strip(), num(r.get("Outstanding"))
+        if not name and not bal: continue
+        if not bal: return None, f"{name or f'Row {n}'} needs an outstanding amount."
+        old = p["loan_list"][int(r["_id"])] if r.get("_id") is not None else {}
+        typ = r.get("Type") or "Other"
+        out.append({**old, "name": name or typ, "type": typ, "owner": owner_of.get(r.get(_OWN), "self"), "outstanding": bal,
+                    "emi": num(r.get("EMI")), "rate": num(r.get("Rate %")), "months": int(num(r.get("Months left")))})
+    return out, None
+
+def upcoming_maturities(p, days=30):
+    """[(days left, name, value)] of FDs and RDs maturing soon or already matured."""
+    today, out = datetime.now().date(), []
+    for x in p.get("fd_list", []):
+        m = to_date(x.get("matures"))
+        if m and (m - today).days <= days:
+            out.append(((m - today).days, f"{x.get('bank') or 'FD'}, {x.get('account') or 'FD'}" + (f" ({x['holder']})" if x.get("holder") else ""), fd_values(x)["end"]))
+    for x in p.get("rd_list", []):
+        v = rd_values(x)
+        if v["matures"] and (v["matures"] - today).days <= days:
+            out.append(((v["matures"] - today).days, f"RD {x.get('name')}", v["end"]))
+    return sorted(out, key=lambda t: t[0])
+
+def maturity_text(days):
+    return "matures today" if days == 0 else f"matures in {days} day{'s' if days != 1 else ''}" if days > 0 else f"matured {-days} day{'s' if days != -1 else ''} ago: renew or remove it"
+
+def render_deposits_section():
     p = get_profile()
-    loan_list = pget("loan_list", [])
+    fds, rds = p.get("fd_list", []), p.get("rd_list", [])
+    fv_, rv = [fd_values(x) for x in fds], [rd_values(x) for x in rds]
+    if fds or rds:
+        put_in = sum(num(x.get("amount")) for x in fds) + sum(v["deposited"] for v in rv)
+        now = sum(v["now"] for v in fv_ + rv)
+        nxt = min((to_date(x["matures"]) for x in fds if to_date(x.get("matures")) and to_date(x["matures"]) >= datetime.now().date()), default=None)
+        ui.kpis([("Money put in", ui.money(put_in), f"{len(fds)} FDs, {len(rds)} RDs", ""), ("Value today", ui.money(now), "Estimated, with interest so far", ""),
+                 ("Interest so far", ui.money(now - put_in, True), "", "up" if now > put_in else ""), ("Next FD matures", f"{nxt:%d %b %Y}" if nxt else "—", "", "")])
+        soon = upcoming_maturities(p, 60)
+        if soon:
+            ui.section("Maturing soon", "Next 60 days")
+            ui.rows([f"<b style='flex:1'>{esc(n)}</b><span class='{'warn' if d <= 7 else ''}'>{maturity_text(d)}</span><b>{fmt(v)}</b>" for d, n, v in soon])
+        no_rate = sum(1 for x in [*fds, *rds] if not num(x.get("rate")))
+        if no_rate:
+            st.caption(f"{no_rate} deposit{'s have' if no_rate > 1 else ' has'} no interest rate, so no interest is counted for {'them' if no_rate > 1 else 'it'}.")
 
-    with st.expander("Add Loan / EMI", expanded=not loan_list):
-        lc1,lc2,lc3 = st.columns(3)
-        with lc1: l_type = st.selectbox("Loan Type", ["Home Loan","Car Loan","Personal Loan","Education Loan","Credit Card","Other"], key="fa_l_type")
-        with lc2: l_bank = st.text_input("Lender / Bank", key="fa_l_bank")
-        with lc3: l_os   = st.number_input("Outstanding Amount (₹)", 0, 500000000, 0, 10000, key="fa_l_os")
-        lc4,lc5,lc6 = st.columns(3)
-        with lc4: l_emi   = st.number_input("Monthly EMI (₹)", 0, 500000, 0, 1000, key="fa_l_emi")
-        with lc5: l_rate  = st.number_input("Interest Rate %", 0.0, 30.0, 8.0, 0.1, key="fa_l_rate")
-        with lc6: l_months= st.number_input("Remaining Months", 0, 600, 60, 1, key="fa_l_months")
-        # Owner tag
-        has_sp = bool(p.get("include_spouse"))
-        sn     = p.get("self_name","Self")
-        spn    = p.get("spouse_name","Spouse")
-        OWNER_OPTS = {sn:"self"}
-        if has_sp: OWNER_OPTS[spn] = "spouse"
-        OWNER_OPTS["Joint"] = "joint"
-        l_owner_lbl = st.radio("Loan taken by", list(OWNER_OPTS.keys()), horizontal=True, key="fa_l_owner")
-        l_owner_val = OWNER_OPTS[l_owner_lbl]
+    a, _ = st.columns([1, 4])
+    with a: ui.upload_button("dep_upload", "Upload Excel")
 
-        if st.button("Add Loan", key="fa_l_add", type="primary"):
-            loan_list.append({"type":l_type,"bank":l_bank,"outstanding":l_os,
-                               "emi":l_emi,"rate":l_rate,"months":l_months,"owner":l_owner_val,
-                               "name": f"{l_type} — {l_bank}" if l_bank else l_type})
-            set_profile("loan_list", loan_list); fa_save(); st.rerun()
+    def save(kind, rows, old, key):
+        out = []
+        for n, r in enumerate(rows, 1):
+            who = owner_of.get(r.get(_OWN), "self")
+            rec, bad = clean_deposit(kind, {**r, "Holder": "" if who == "self" else names[who], "In net worth": "No" if r.get("In net worth") is False else "Yes"})
+            if bad:
+                st.error(f"Row {n}: {bad}"); return
+            if rec: out.append({**(old[int(r["_id"])] if r.get("_id") is not None else {}), **rec, "owner": who})
+        set_profile("fd_list" if kind == "FD" else "rd_list", out)
+        if fa_save(): ui.edited(key)
+        st.rerun()
 
-    if loan_list:
-        total_os  = sum(_flt(l.get("outstanding",0)) for l in loan_list)
-        total_emi = sum(_flt(l.get("emi",0)) for l in loan_list)
-        names = {"self": p.get("self_name", "Self"), "spouse": p.get("spouse_name", "Spouse"), "joint": "Joint"}
-        payoff = lambda l: loan_balance(l, 10**4)
-        ui.kpis([("Outstanding", ui.money(total_os), f"{len(loan_list)} loan(s)", ""), ("Monthly EMI", ui.money(total_emi), "", ""),
-                 ("Highest rate", ui.pct(max(num(l.get("rate")) for l in loan_list), False), "Usually the first to prepay", "")])
-        ui.table([{"Loan": l.get("name") or l.get("type"), "Belongs to": names.get(l.get("owner", "self"), ""), "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")),
-                   "Rate": num(l.get("rate")), "Months left": num(l.get("months")), "Left after term": payoff(l)} for l in loan_list],
-                 {"Outstanding": "money", "EMI": "money", "Rate": "pct", "Months left": "int", "Left after term": "money"}, key="loan_table")
-        if any(payoff(l) > max(1000, num(l.get("outstanding")) * .02) for l in loan_list):
-            st.caption("'Left after term' above zero means the EMI and months entered don't fully repay that loan. Check those details.")
-        with st.expander("Edit or remove a loan"):
-            i = st.selectbox("Loan", range(len(loan_list)), format_func=lambda k: loan_list[k].get("name") or "Loan", key="el_sel")
-            l = loan_list[i]
-            e1, e2, e3, e4 = st.columns(4)
-            upd = {"outstanding": e1.number_input("Outstanding (₹)", 0, 500000000, int(num(l.get("outstanding"))), 10000, key=f"el_os_{i}"),
-                   "emi": e2.number_input("EMI (₹)", 0, 5000000, int(num(l.get("emi"))), 1000, key=f"el_emi_{i}"),
-                   "rate": e3.number_input("Interest rate %", 0.0, 50.0, num(l.get("rate")), 0.1, key=f"el_rate_{i}"),
-                   "months": e4.number_input("Months left", 0, 600, int(num(l.get("months"))), 1, key=f"el_mo_{i}")}
-            s1, s2, _ = st.columns([1, 1, 4])
-            if s1.button("Save", key=f"el_save_{i}", type="primary", width="stretch"):
-                loan_list[i] = {**l, **upd}; set_profile("loan_list", loan_list); fa_save(); st.rerun()
-            if s2.button("Remove", key=f"del_loan_{i}", width="stretch"):
-                loan_list.pop(i); set_profile("loan_list", loan_list); fa_save(); st.rerun()
-    else:
-        st.info("No loans added. Use the form above to add your first loan.")
+    names = all_owner_names(p); owner_of = {v: k for k, v in names.items()}
+    whose = ui.col_pick(list(names.values()))
+    calc = "Worked out by the app when you save"
+    ui.section("Fixed deposits")
+    accounts = list(dict.fromkeys(x.get("account") or "Other" for x in fds))
+    if len(accounts) > 1:
+        ui.bars([(a, v, fmt(v)) for a in accounts for v in (sum(y["now"] for x, y in zip(fds, fv_) if (x.get("account") or "Other") == a),)])
+    order = sorted(range(len(fds)), key=lambda i: (accounts.index(fds[i].get("account") or "Other"), str(fds[i].get("matures") or "9")))
+    rows = ui.edit_table([{"Account": fds[i].get("account") or "Other", "Bank": fds[i].get("bank"), _OWN: names[deposit_owner(p, fds[i])], "Amount": num(fds[i].get("amount")), "Rate %": num(fds[i].get("rate")) or None,
+                           "Opened": to_date(fds[i].get("opened")), "Matures": to_date(fds[i].get("matures")), "At maturity": round(fv_[i]["end"]) if fv_[i]["end"] else None, "In net worth": fds[i].get("count") is not False,
+                           "Note": fds[i].get("note"), "_id": i} for i in order],
+                         {"Account": ui.col_text(), "Bank": ui.col_text(), _OWN: whose, "Amount": ui.col_money(), "Rate %": ui.col_num(step=.05), "Opened": ui.col_date(), "Matures": ui.col_date(),
+                          "At maturity": ui.col_money(disabled=True, help=calc), "In net worth": st.column_config.CheckboxColumn(default=True), "Note": ui.col_text(width="medium")},
+                         key="fds", view_kinds={"Amount": "money", "At maturity": "money", "Rate %": "pct"})
+    if rows is not None: save("FD", rows, fds, "fds")
+
+    ui.section("Recurring deposits")
+    rows = ui.edit_table([{"RD name": r.get("name"), "Bank": r.get("bank"), _OWN: names[deposit_owner(p, r)], "Monthly amount": num(r.get("monthly")), "Rate %": num(r.get("rate")) or None, "First month": to_date(r.get("start")), "Months": num(r.get("months")),
+                           "Instalments paid": r.get("paid"), "Paid so far": v["deposited"], "At maturity": round(v["end"]) if v["end"] else None, "In net worth": r.get("count") is not False, "Note": r.get("note"), "_id": i}
+                          for i, (r, v) in enumerate(zip(rds, rv))],
+                         {"RD name": ui.col_text(), "Bank": ui.col_text(), _OWN: whose, "Monthly amount": ui.col_money(), "Rate %": ui.col_num(step=.05), "First month": ui.col_date(), "Months": ui.col_num(step=1),
+                          "Instalments paid": ui.col_num(step=1, help="Leave empty if none were missed: the app counts them"), "Paid so far": ui.col_money(disabled=True, help=calc),
+                          "At maturity": ui.col_money(disabled=True, help=calc), "In net worth": st.column_config.CheckboxColumn(default=True), "Note": ui.col_text()},
+                         key="rds", view_kinds={"Monthly amount": "money", "Paid so far": "money", "At maturity": "money", "Rate %": "pct", "Months": "int", "Instalments paid": "int"})
+    if rows is not None: save("RD", rows, rds, "rds")
+
+
+def render_liabilities_section():
+    p = get_profile()
+    loans, names = p.get("loan_list", []), all_owner_names(p)
+    if loans:
+        top = max(loans, key=lambda l: num(l.get("rate")))
+        ui.kpis([("Outstanding", ui.money(sum(num(l.get("outstanding")) for l in loans)), "", ""), ("Monthly EMI", ui.money(sum(num(l.get("emi")) for l in loans)), "", ""),
+                 ("Highest rate", ui.pct(num(top.get("rate")), False), f"{top.get('name', 'Loan')}: usually the first to prepay", "")])
+    rows = ui.edit_table([{"Loan": l.get("name") or l.get("type"), "Type": l.get("type", "Other"), _OWN: names.get(l.get("owner", "self"), names["self"]),
+                           "Outstanding": num(l.get("outstanding")), "EMI": num(l.get("emi")), "Rate %": num(l.get("rate")), "Months left": num(l.get("months")), "_id": i}
+                          for i, l in enumerate(loans)],
+                         {"Loan": ui.col_text(width="medium"), "Type": ui.col_pick(LOAN_TYPES), _OWN: ui.col_pick(list(names.values())), "Outstanding": ui.col_money(),
+                          "EMI": ui.col_money(), "Rate %": ui.col_num(step=.05), "Months left": ui.col_num(step=1)}, key="loans",
+                         view_kinds={"Outstanding": "money", "EMI": "money", "Rate %": "pct", "Months left": "int"})
+    short = [l.get("name", "Loan") for l in loans if loan_balance(l, 10**4) > max(1000, num(l.get("outstanding")) * .02)]
+    if short:
+        st.caption(f"The EMI and months entered don't fully repay: {', '.join(short)}. Check those details.")
+    if rows is not None:
+        new, problem = apply_loan_rows(p, rows)
+        if problem:
+            st.error(problem); return
+        set_profile("loan_list", new)
+        if fa_save(): ui.edited("loans")
+        st.rerun()
 
 
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: GOALS (preserved + enhanced)
 # ═══════════════════════════════════════════════════════════════════
+def apply_goal_rows(p, rows):
+    out = []
+    for n, r in enumerate(rows, 1):
+        name, target = str(r.get("Goal") or "").strip(), num(r.get("Target"))
+        if not name and not target: continue
+        if not target: return None, f"{name or f'Row {n}'} needs a target amount."
+        old = p["goal_list"][int(r["_id"])] if r.get("_id") is not None else {}
+        typ = r.get("Type") or "Other"
+        out.append({**old, "name": name or typ, "type": typ, "target": target, "saved": num(r.get("Saved so far")), "years": max(1, int(num(r.get("Years left"), 10)))})
+    return out, None
+
 def render_goals_section():
-    sec_header("Goals")
+    ui.section("Goals")
     p = get_profile()
-    goal_list = pget("goal_list", [])
-
-    with st.expander("Add Goal", expanded=not goal_list):
-        gc1,gc2,gc3 = st.columns(3)
-        with gc1: g_type = st.selectbox("Goal Type", GOAL_TYPES, key="fa_g_type")
-        with gc2: g_name = st.text_input("Goal Name", placeholder="e.g. Retire at 55", key="fa_g_name")
-        with gc3: g_target= st.number_input("Target Amount (₹)", 0, 1000000000, 0, 50000, key="fa_g_target")
-        gc4,gc5 = st.columns(2)
-        with gc4: g_saved = st.number_input("Already Saved (₹)", 0, 1000000000, 0, 10000, key="fa_g_saved")
-        with gc5: g_years = st.number_input("Years to Goal", 1, 40, 10, 1, key="fa_g_years")
-        if st.button("Add Goal", key="fa_g_add", type="primary"):
-            name = g_name or g_type
-            goal_list.append({"type":g_type,"name":name,"target":g_target,"saved":g_saved,"years":g_years})
-            set_profile("goal_list", goal_list); fa_save(); st.rerun()
-
-    if goal_list:
-        for i, g in enumerate(goal_list):
-            target, saved, years = num(g.get("target")), num(g.get("saved")), num(g.get("years"), 10)
+    goals = p.get("goal_list", [])
+    if goals:
+        rows = []
+        for g in goals:
+            target, saved, years = num(g.get("target")), num(g.get("saved")), max(1, num(g.get("years"), 10))
             done = min(100, saved / target * 100) if target else 0
-            a1, a2 = st.columns([12, 1], vertical_alignment="center")
-            with a1:
-                ui.bars([(g.get("name", "Goal"), done, f"{done:.0f}% · {fmt(saved)} of {fmt(target)} · {years:.0f} year{'s' if years != 1 else ''} · {fmt(max(0, target - saved) / max(1, years * 12))} a month")], scale=100)
-            with a2:
-                if st.button(":material/delete:", key=f"del_goal_{i}", help="Remove goal", type="tertiary"):
-                    goal_list.pop(i); set_profile("goal_list", goal_list); fa_save(); st.rerun()
+            rows.append((g.get("name", "Goal"), done, f"{done:.0f}% · {fmt(max(0, target - saved) / (years * 12))} a month"))
+        ui.bars(rows, scale=100)
         st.caption("The monthly figure ignores investment growth, so it is on the safe side.")
-    else:
-        st.info("No goals set yet. Add your first financial goal above.")
+    rows = ui.edit_table([{"Goal": g.get("name"), "Type": g.get("type", "Other"), "Target": num(g.get("target")), "Saved so far": num(g.get("saved")), "Years left": num(g.get("years"), 10), "_id": i}
+                          for i, g in enumerate(goals)],
+                         {"Goal": ui.col_text(width="medium"), "Type": ui.col_pick(GOAL_TYPES), "Target": ui.col_money(), "Saved so far": ui.col_money(), "Years left": ui.col_num(step=1)},
+                         key="goals", view_kinds={"Target": "money", "Saved so far": "money", "Years left": "int"})
+    if rows is not None:
+        new, problem = apply_goal_rows(p, rows)
+        if problem:
+            st.error(problem); return
+        set_profile("goal_list", new)
+        if fa_save(): ui.edited("goals")
+        st.rerun()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1030,7 +771,7 @@ def render_goals_section():
 # ═══════════════════════════════════════════════════════════════════
 _RATE_FOR = (("stock", "stocks", "Stocks"), ("mutual", "mf", "Mutual Funds"), ("epf", "epf", "EPF / PF"),
              ("nps", "nps", "NPS"), ("gold", "gold", "Gold"), ("real", "realty", "Real Estate"),
-             ("fd", "fd", "FD / Savings"), ("ppf", "fd", "FD / Savings"), ("savings", "savings", "FD / Savings"))
+             ("lent", None, "FD / Savings"), ("fd", "fd", "FD / Savings"), ("ppf", "fd", "FD / Savings"), ("savings", "savings", "FD / Savings"))
 
 def compute_net_worth(p, rates, years):
     """Projected (net, gross, debt, breakdown). At years=0 this is exactly today's
@@ -1040,7 +781,7 @@ def compute_net_worth(p, rates, years):
     for a in net_worth_summary(p)["assets"]:
         atype = str(a.get("type", "")).lower()
         rate_key, cat = next(((r, c) for w, r, c in _RATE_FOR if w in atype), ("savings", "FD / Savings"))
-        rate = num(rates.get(rate_key), BENCHMARKS[rate_key])
+        rate = num(rates.get(rate_key), BENCHMARKS[rate_key]) if rate_key else 0      # money lent doesn't grow
         breakdown[cat] += fv(num(a.get("value")), rate, years) + fv_annuity(num(a.get("monthly")), rate, years)
     if years > 0:                                  # policies pay out later; they are not today's wealth
         breakdown["Insurance"] = sum(num(i.get("maturity")) + num(i.get("monthly_payout")) * 12 * years
@@ -1234,13 +975,10 @@ def _call_groq(api_key, system, messages, max_tokens=2000):
 
 def render_ai_advisor_section(scope="all"):
     p = get_profile()
-    if scope in ("wealth", "budget", "all") and not p.get("self_name"):
-        st.info("Fill in Wealth → Profile first so the AI has your financial context.")
-        return
     if scope == "stocks" and not any(pf.get("stocks") for pf in current_portfolios()):
-        st.info("Add stocks on the Portfolio page first."); return
+        st.info("Add stocks first."); return
     if scope == "mf" and not current_funds(p):
-        st.info("Add mutual funds on the Portfolio page first."); return
+        st.info("Add mutual funds first."); return
 
     context   = build_financial_context(p, scope)
     groq_key  = st.session_state.get("groq_api_key","")
@@ -1330,50 +1068,96 @@ def render_ai_advisor_section(scope="all"):
 # ═══════════════════════════════════════════════════════════════════
 # SECTION: OVERVIEW (enhanced with dual-contributor budget)
 # ═══════════════════════════════════════════════════════════════════
+def wealth_by_owner(p, assets):
+    """[(owner, name, {group: value}, loans)] for everyone who owns or owes something."""
+    names, out = all_owner_names(p), []
+    for o, n in names.items():
+        g = dict.fromkeys(ASSET_GROUPS, 0.0)
+        for a in assets:
+            if (a.get("owner") or "self") == o: g[asset_group(a.get("type"))] += num(a.get("value"))
+        owes = sum(num(l.get("outstanding")) for l in p.get("loan_list", []) if (l.get("owner") or "self") == o)
+        if any(g.values()) or owes: out.append((o, n, g, owes))
+    return out
+
+def ownership_rows(p):
+    """Everything that can have an owner: {"What", "Kind", "Value", _OWN, "_id"}."""
+    names, out = all_owner_names(p), []
+    def row(i, what, kind, value, owner): out.append({"What": what, "Kind": kind, "Value": round(num(value)), _OWN: names.get(owner, names["self"]), "_id": i})
+    for i, pf in enumerate(current_portfolios()):
+        if pf.get("stocks"): row(f"pf:{i}", pf["name"], "Stocks", sum(holding_value(s) for s in pf["stocks"]), portfolio_owner(p, pf))
+    accounts = {}
+    for f in current_funds(p): accounts.setdefault(f.get("_account_id", "manual"), []).append(f)
+    for a, fs in accounts.items(): row(f"mf:{a}", fs[0].get("_account_name") or "Funds", "Mutual funds", sum(fund_value(f) for f in fs), fund_owner(p, fs[0]))
+    groups = {}
+    for d in p.get("fd_list", []): groups.setdefault((d.get("account") or "Other", deposit_owner(p, d)), []).append(d)
+    for (acc, o), ds in groups.items(): row(f"fd:{o}:{acc}", acc, "FD", sum(fd_values(d)["now"] for d in ds), o)
+    for i, d in enumerate(p.get("rd_list", [])): row(f"rd:{i}", d.get("name"), "RD", rd_values(d)["now"], deposit_owner(p, d))
+    for r in asset_rows(p):
+        if not r["_id"].startswith("spouse_"): row(f"as:{r['_id']}", r["Asset"], r["Type"], r["Value today"], {v: k for k, v in names.items()}.get(r[_OWN], "self"))
+    for i, l in enumerate(p.get("loan_list", [])): row(f"loan:{i}", l.get("name"), "Loan", -num(l.get("outstanding")), l.get("owner", "self"))
+    return out
+
+def apply_owners(p, before, after):
+    """Store changed owners. Returns True if everything was saved."""
+    names = all_owner_names(p); owner_of = {v: k for k, v in names.items()}
+    was = {r["_id"]: r[_OWN] for r in before}
+    changed = {r["_id"]: owner_of.get(r[_OWN], "self") for r in after if r.get("_id") in was and r[_OWN] != was[r["_id"]]}
+    pfs, funds, new = {}, {}, copy.deepcopy(p)
+    listed = {m["name"] for m in new.get("members", [])}      # keep a person even if this edit moves away their last item
+    for o in dict.fromkeys(changed.values()):
+        if o not in ("self", "spouse", "joint") and o not in listed: new.setdefault("members", []).append({"name": o, "relation": "Other"})
+    assets = {}
+    for i, o in changed.items():
+        kind, _, k = i.partition(":")
+        if kind == "pf": pfs[int(k)] = o
+        elif kind == "mf": funds[k] = o
+        elif kind == "fd":
+            old, _, acc = k.partition(":")
+            for d, src in zip(new["fd_list"], p["fd_list"]):
+                if (src.get("account") or "Other") == acc and deposit_owner(p, src) == old: d.update(owner=o, holder="" if o == "self" else names[o])
+        elif kind == "rd": new["rd_list"][int(k)].update(owner=o, holder="" if o == "self" else names[o])
+        elif kind == "loan": new["loan_list"][int(k)]["owner"] = o
+        else: assets[k] = names[o]
+    if assets:
+        new = apply_asset_rows(new, [{**r, _OWN: assets.get(r["_id"], r[_OWN])} for r in asset_rows(new)])[0]
+    if "manual" in funds: new["mf_owner"] = funds.pop("manual")
+    ok = True
+    if pfs:
+        from equitex.app import save_portfolios
+        for i, o in pfs.items(): st.session_state.portfolios[i].update(owner=o, holder="" if o == "self" else names[o])
+        ok = save_portfolios()
+    if funds:
+        from equitex.funds import get_store, save_store
+        store = get_store()
+        for a, o in funds.items(): store["accounts"][a]["owner"] = o
+        ok = save_store(store) and ok
+    if new != p:
+        st.session_state.fa_profile = new
+        ok = fa_save() and ok
+    return ok
+
 def render_overview_section():
     p = get_profile()
-    if not p.get("self_name"):
-        st.info("Fill in the Profile tab first to see your overview.")
-        return
-
-    self_name   = p.get("self_name","Self")
-    spouse_name = p.get("spouse_name","Spouse") if p.get("include_spouse") else None
-    has_spouse  = bool(p.get("include_spouse"))
-
-    # ── Get current month's budget ─────────────────────────────
-    mk = st.session_state.get("fa_budget_month", current_month_key())
-    budget   = get_month_budget(mk)
-    total_income, total_exp, total_sav, surplus, total_fixed, total_variable = _budget_summary(budget)
-
-    # ── Assets ─────────────────────────────────────────────────
     nw = net_worth_summary(p)
-    all_assets, total_nw, total_debt, net_worth = nw["assets"], nw["gross"], nw["loans"], nw["net"]
-
-    ui.kpis([("Family net worth", fmt(net_worth), f"Assets {fmt(total_nw)} · Loans {fmt(total_debt)}", ""),
-             ("Income", fmt(total_income), month_label(mk), ""), ("Expenses", fmt(total_exp), "", ""), ("Savings", fmt(total_sav), "", ""),
-             ("Left over", fmt(surplus), "", "down" if surplus < 0 else "")])
-    left, right = st.columns([1.5, 1])
-    with left:
-        ui.section("Assets")
-        if all_assets:
-            ranked = sorted(all_assets, key=lambda a: -num(a.get("value")))
-            ui.bars([(a.get("name", ""), num(a.get("value")), f"{fmt(a.get('value'))} · {num(a.get('value')) / (total_nw or 1) * 100:.0f}%", OWNER_COLORS.get(a.get("owner", "self"), OWNER_COLORS["self"])) for a in ranked[:12]])
-            if has_spouse:
-                st.markdown(" ".join(f'<span style="font-size:12px;color:var(--text-muted);margin-right:14px"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:{OWNER_COLORS[k]};margin-right:6px"></i>{esc(n)}</span>'
-                                     for k, n in (("self", self_name), ("spouse", spouse_name), ("joint", "Joint"))), unsafe_allow_html=True)
-        else:
-            ui.empty("No assets yet", "Add them in the Assets tab.")
-    with right:
-        ui.section("Where the money goes", month_label(mk))
-        if total_income or total_exp:
-            ui.bars([("Fixed", total_fixed, fmt(total_fixed)), ("Variable", total_variable, fmt(total_variable)), ("Savings", total_sav, fmt(total_sav)), ("Left over", max(0, surplus), fmt(surplus))])
-        else:
-            ui.rows(["No budget entered for this month."])
-        goals = p.get("goal_list", [])
-        if goals:
-            ui.section("Goals")
-            ui.bars([(g.get("name", "Goal"), min(100, num(g.get("saved")) / num(g.get("target")) * 100) if num(g.get("target")) else 0,
-                      f"{min(100, num(g.get('saved')) / num(g.get('target')) * 100) if num(g.get('target')) else 0:.0f}%") for g in goals[:6]], scale=100)
+    ui.kpis([("Family net worth", ui.money(nw["net"]), "", ""), ("Everything owned", ui.money(nw["gross"]), "", ""), ("Loans", ui.money(nw["loans"]), "", "")])
+    people = wealth_by_owner(p, nw["assets"])
+    if not people:
+        ui.empty("Nothing here yet", "Upload your files, or add things in the Assets, FD & RD and Loans tabs."); return
+    names = all_owner_names(p)
+    ui.section("Whose wealth it is")
+    ui.bars([(n, sum(g.values()) - owes, f"{fmt(sum(g.values()) - owes)}", ui.owner_color(names, o)) for o, n, g, owes in people])
+    used = [k for k in ASSET_GROUPS if any(g[k] for _, _, g, _ in people)]
+    ui.table([{"Person": n, **{k: g[k] or None for k in used}, "Loans": owes or None, "Net worth": sum(g.values()) - owes} for _, n, g, owes in people],
+             {**{k: "money" for k in used}, "Loans": "money", "Net worth": "money"}, key="own_table")
+    ui.section("Change who owns something", "Click a name in the last column and pick someone else")
+    rows = ownership_rows(p)
+    new = ui.edit_table(rows, {"What": ui.col_text(disabled=True, width="medium"), "Kind": ui.col_text(disabled=True), "Value": st.column_config.NumberColumn(disabled=True, format="localized"),
+                               _OWN: ui.col_pick(list(names.values()), required=True)}, key="owners", can_add=None, view_kinds={"Value": "money"})
+    st.caption("Someone missing from the list? Add them in the Profile tab.")
+    if new is not None:
+        if apply_owners(p, rows, new):
+            for k in ("owners", "assets", "fds", "rds", "loans"): ui.edited(k)
+        st.rerun()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1520,32 +1304,3 @@ def merge_template(old, new):
     return {**old, **filled}, replaced
 
 
-def render_template_import_inner():
-    with st.expander("Import from EQUITEX Finance Template (.xlsx)", expanded=not st.session_state.get("fa_profile")):
-        st.markdown("""<div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
-            Fill in the EQUITEX Finance Template in Excel, then upload it here. Your monthly budgets and
-            added assets are kept.
-        </div>""", unsafe_allow_html=True)
-        uploaded = st.file_uploader("Upload Template", type=["xlsx"],
-            key="fa_template_upload", label_visibility="collapsed")
-        if not uploaded:
-            return
-        try:
-            profile, warns = import_from_template(uploaded)
-        except Exception:
-            _log.error("Template import failed", exc_info=True)
-            profile, warns = None, ["That template could not be read. Please check it and try again."]
-        if profile is None:
-            for w in warns: st.error(w)
-            return
-        merged, replaced = merge_template(get_profile(), clean_profile(profile)[0])
-        for w in warns: st.caption(f"{w}")
-        if replaced:
-            st.warning("This will replace your current " + ", ".join(replaced) + " with the ones in the file.")
-        if st.button("Import this template", key="fa_template_apply", type="primary"):
-            from equitex.store import notify, request_reload
-            st.session_state.fa_profile = merged
-            if fa_save():
-                notify("Template imported.", "success")
-                request_reload()                   # refresh every form with the new values
-            st.rerun()

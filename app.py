@@ -11,7 +11,7 @@ import warnings
 import io
 import re
 import openpyxl
-from equitex.core import clean_portfolios, clean_qty, decision_for, has_price, holding_value, merge_holdings, num
+from equitex.core import BROKER_NAMES, fund_value, clean_portfolios, clean_qty, decision_for, has_price, holding_value, merge_holdings, num
 from equitex.store import notify
 import equitex.ui as ui
 try:
@@ -82,14 +82,6 @@ def _report_error(label):
 # ─────────────────────────────────────────────
 PORTFOLIO_COLORS = ["#0090ff","#00c87a","#ffb000","#ff3b5c","#a855f7","#00d4ff","#ff6b35"]
 
-DEFAULT_PORTFOLIO = [
-    {"ticker":"RELIANCE.NS","name":"Reliance Industries","qty":10,"buy_price":2400,"invested":24000,"market_value":0,"pnl_broker":0,"sector":"Energy","ltp":0,"market_cap_type":"Large Cap"},
-    {"ticker":"TCS.NS","name":"Tata Consultancy Services","qty":5,"buy_price":3500,"invested":17500,"market_value":0,"pnl_broker":0,"sector":"IT","ltp":0,"market_cap_type":"Large Cap"},
-    {"ticker":"HDFCBANK.NS","name":"HDFC Bank","qty":15,"buy_price":1500,"invested":22500,"market_value":0,"pnl_broker":0,"sector":"Banking","ltp":0,"market_cap_type":"Large Cap"},
-    {"ticker":"INFY.NS","name":"Infosys","qty":12,"buy_price":1400,"invested":16800,"market_value":0,"pnl_broker":0,"sector":"IT","ltp":0,"market_cap_type":"Large Cap"},
-    {"ticker":"BAJFINANCE.NS","name":"Bajaj Finance","qty":3,"buy_price":6800,"invested":20400,"market_value":0,"pnl_broker":0,"sector":"NBFC","ltp":0,"market_cap_type":"Large Cap"},
-]
-
 POSITIVE_WORDS = ["profit","growth","surge","rally","strong","beat","record","upgrade","buy","bullish","gain","rise","positive","outperform","robust","expansion","acquisition","dividend","win","success"]
 NEGATIVE_WORDS = ["loss","decline","fall","crash","weak","miss","downgrade","sell","bearish","drop","negative","underperform","concern","risk","fraud","investigation","penalty","debt","warning","layoff"]
 
@@ -139,6 +131,7 @@ def holding_rows(portfolios, with_portfolio=False):
             row = {"Company": s["name"], "Ticker": s["ticker"].replace(".NS", "") + (" (check)" if s.get("ticker_check") else "")}
             if with_portfolio:
                 row["Portfolio"] = pf["name"]
+            row["Broker"] = s.get("broker") or "—"
             row.update({"Qty": s["qty"], "Avg cost": num(s.get("buy_price")), "Price": ltp or None,
                         "Day": (ltp / prev - 1) * 100 if ltp and prev else None,
                         "Invested": inv, "Value": v, "Weight": v / total * 100,
@@ -907,25 +900,47 @@ def quick_price(ticker):
         return 0.0, 0.0, ""
 
 
-def refresh_current_values(stocks):
-    """Populate market_value/pnl_broker for a list of stock dicts using a
-    quick live-price fetch per ticker — called right after import so
-    Current Value and Net Worth are accurate immediately, not only after
-    a full manual Analyze run."""
+def refresh_current_values(stocks, deadline=60):
+    """Latest price for each stock, a few at a time. Stops waiting after `deadline` seconds;
+    stocks without an answer keep their last known price."""
+    from concurrent.futures import wait
     from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
     ctx = get_script_run_ctx()
     def price(t):
         add_script_run_ctx(ctx=ctx)
         return quick_price(t)
-    with ThreadPoolExecutor(4) as pool:            # a few at a time, to stay under rate limits
-        prices = list(pool.map(price, [s.get("ticker", "") for s in stocks]))
-    for s, (ltp, prev, day) in zip(stocks, prices):
+    pool = ThreadPoolExecutor(4)                   # few, to stay under rate limits
+    jobs = {t: pool.submit(price, t) for t in dict.fromkeys(s.get("ticker", "") for s in stocks)}
+    done, _ = wait(jobs.values(), timeout=deadline)
+    pool.shutdown(wait=False, cancel_futures=True)
+    for s in stocks:
+        job = jobs[s.get("ticker", "")]
+        ltp, prev, day = job.result() if job in done else (0, 0, "")
         if ltp > 0:
             s["prev_close"], s["priced_at"] = round(prev, 2), day
             s["ltp"] = round(ltp, 2)
             s["market_value"] = round(num(s.get("qty")) * ltp, 2)
             s["pnl_broker"] = round(s["market_value"] - num(s.get("invested")), 2)
     return stocks
+
+def auto_refresh():
+    """Once per visit: today's prices and NAVs, without the user asking."""
+    if st.session_state.get("_auto_done"):
+        return
+    st.session_state._auto_done = True
+    stocks = [s for pf in st.session_state.get("portfolios", []) for s in pf["stocks"]]
+    try:
+        with st.spinner("Updating prices…"):
+            if stocks:
+                before = [s.get("ltp") for s in stocks]
+                refresh_current_values(stocks, deadline=12)
+                if [s.get("ltp") for s in stocks] != before:
+                    save_portfolios(quiet=True)
+            if _MF_AVAILABLE:
+                from equitex.funds import quick_nav_update
+                quick_nav_update()
+    except Exception:
+        _log.warning("Automatic refresh failed", exc_info=True)
 
 
 def parse_master_template(file_bytes, fname):
@@ -1157,6 +1172,7 @@ def parse_zerodha_holdings(file_bytes):
             invested = round(qty * avg, 2)
 
             portfolio.append({
+                "broker": "Zerodha",
                 "ticker": ticker,
                 "name": clean_sym,
                 "isin": isin,
@@ -1229,6 +1245,7 @@ def parse_angel_broking_holdings(file_bytes):
             invested = round(qty * avg, 2)
 
             portfolio.append({
+                "broker": "Angel One",
                 "ticker": ticker,
                 "name": name,
                 "isin": isin,
@@ -1274,7 +1291,7 @@ def parse_broker_file(file_bytes, fname, broker_hint="auto"):
                 else pd.read_excel(io.BytesIO(file_bytes), header=None, nrows=10))
         cells = {str(c).strip().lower() for c in head.to_numpy().ravel()}
         if any(c.startswith(("scheme name", "fund name")) for c in cells):
-            return None, "This is a mutual fund file. Upload it under Portfolio, Mutual funds, Import statement."
+            return None, "This is a mutual fund file. It can't be used for stocks."
     except Exception:
         pass                                       # unreadable files are reported by the parsers below
 
@@ -1437,21 +1454,21 @@ def generate_excel_report(results):
 # ─────────────────────────────────────────────
 NAV_LABELS = [
     ":material/space_dashboard: Dashboard",
-    ":material/candlestick_chart: Portfolio",
+    ":material/candlestick_chart: Stocks",
+    ":material/donut_small: Mutual funds",
     ":material/account_balance: Wealth",
     ":material/receipt_long: Budget",
     ":material/forum: AI Advisor",
+    ":material/upload_file: Upload",
     ":material/settings: Settings",
 ]
 
-def go_to(page):
-    """Switch page on the next run (the menu can't be changed once it is drawn)."""
-    st.session_state._nav_to = next(l for l in NAV_LABELS if l.endswith(page))
 
 def _open_portfolio(i):
     st.session_state.active_portfolio_idx = i
     st.session_state.show_add_portfolio = False
-    go_to("Portfolio")
+    st.session_state._pf_tab = "My stocks"
+    ui.go_to("Stocks")
 
 def render_navbar():
     from equitex.store import current_profile_name, sign_out
@@ -1481,95 +1498,62 @@ def render_navbar():
 # ─────────────────────────────────────────────
 # ADD PORTFOLIO MODAL
 # ─────────────────────────────────────────────
-BROKER_FORMATS = {"Detect automatically": "auto", "Zerodha": "zerodha", "Angel One": "angel", "Any other broker": "generic"}
-STOCK_FORMATS = ("zerodha", "angel", "generic")
+MAX_PORTFOLIOS = 5
+
+def read_holdings(name, data):
+    """(rows, broker, note, error) from a holdings file."""
+    csv = name.lower().endswith(".csv")
+    rows, msg = parse_broker_file(data, name, "generic" if csv else "auto")
+    if not rows:
+        return None, None, None, msg or "No holdings were found in that file."
+    broker = rows[0].get("broker")
+    if not broker:                                 # Kite's own CSV has these headings
+        head = data[:400].decode("latin-1").lower()
+        broker = "Zerodha" if csv and "instrument" in head and "avg. cost" in head else "Other broker"
+    return rows, broker, msg.replace("__WARN__", "").strip() if msg else None, None
+
+def import_stocks(rows, broker, pf_idx=None):
+    """Replace this broker's stocks in one portfolio (a first one is created when there is none).
+    Returns a sentence for the user, or None if it wasn't saved."""
+    portfolios = st.session_state.portfolios
+    if pf_idx is None and portfolios:              # an earlier file in the same upload created it
+        pf_idx = 0
+    if pf_idx is None or pf_idx >= len(portfolios):
+        portfolios.append({"name": "My stocks", "holder": "", "color": portfolio_color(len(portfolios)), "stocks": [], "results": [], "analyzed": False, "pnl_pct": 0})
+        pf_idx = len(portfolios) - 1
+    pf = portfolios[pf_idx]
+    merged, done = merge_holdings(pf["stocks"], rows, broker)
+    refresh_current_values([s for s in merged if s.get("broker") == broker], deadline=25)
+    pf.update(stocks=merged, results=[], analyzed=False)
+    st.session_state.active_portfolio_idx = pf_idx
+    ui.edited(f"stocks_{pf_idx}")
+    if not save_portfolios():
+        return None
+    few = lambda xs: ", ".join(xs[:5]) + (f" and {len(xs) - 5} more" if len(xs) > 5 else "")
+    return (f"{broker} in {pf['name']}: {done['added']} added, {done['updated']} updated"
+            + (f", {len(done['removed'])} removed because they are no longer in the file ({few(done['removed'])})" if done["removed"] else "") + "."
+            + (f" No broker is recorded for {few(done['unknown'])}: check them with Edit on the Stocks page." if done["unknown"] else ""))
 
 def render_add_portfolio_modal():
-    ui.page_header("Add portfolio", "Upload a holdings file, or create an empty portfolio and add stocks later")
-    c1, c2, c3 = st.columns([2,2,1])
-    with c1:
-        pf_name = st.text_input("Portfolio Name *", placeholder="e.g. Long Term Growth, Retirement Fund...", key="new_pf_name")
-    with c2:
-        pf_holder = st.text_input("Account Holder Name", placeholder="e.g. Rahul Kumar, Priya (Spouse)...", key="new_pf_holder",
-                                   help="Whose demat account this is — shown alongside the portfolio everywhere.")
-    with c3:
-        color_idx = st.selectbox("Color Tag", range(len(PORTFOLIO_COLORS)),
-            format_func=lambda i: ["Blue","Green","Amber","Red","Purple","Cyan","Orange"][i],
-            key="new_pf_color")
-
-    broker_choice = st.selectbox("Which file are you uploading?", list(BROKER_FORMATS), key="new_pf_broker")
-
-    uploaded = st.file_uploader(
-        "Holdings file (optional)",
-        type=["xlsx", "csv"],
-        key="new_pf_file",
-    )
-    ui.format_downloads(STOCK_FORMATS, "new")
-
-    cb, ca, _ = st.columns([1,1,2])
-    with ca:
-        if st.button("Cancel", key="cancel_add_pf", width='stretch'):
-            st.session_state.show_add_portfolio = False
-            for k in ["new_pf_name","new_pf_holder","new_pf_color","new_pf_file"]: st.session_state.pop(k, None)
-            st.rerun()
-    with cb:
-        if st.button("Create portfolio", key="create_pf_btn", width='stretch', type="primary"):
-            if not pf_name or not pf_name.strip():
-                st.error("Please enter a portfolio name.")
-                return
-
-            stocks, parse_error, parse_warning = [], None, None
-            if uploaded is not None:
-                try:
-                    file_bytes = uploaded.read()
-                    if uploaded.name.lower().endswith(".csv"):
-                        # dedicated parsers are Excel-only (they need openpyxl row scanning);
-                        # CSV always goes through the generic column-matcher
-                        parsed, err = parse_broker_file(file_bytes, uploaded.name, "generic")
-                    else:
-                        parsed, err = parse_broker_file(file_bytes, uploaded.name, BROKER_FORMATS[broker_choice])
-                    if err and str(err).startswith("__WARN__"):
-                        parse_warning = err.replace("__WARN__", "").strip()
-                        stocks = parsed or []
-                    elif err:
-                        parse_error = err
-                    else:
-                        stocks = parsed or []
-                except Exception:
-                    _log.error("Import failed", exc_info=True)
-                    parse_error = "that file could not be read."
-
-            if parse_error:
-                st.error(f"Could not parse file: {parse_error}")
-                return
-
-            if stocks:
-                with st.spinner(f"Fetching live prices for {len(stocks)} stocks…"):
-                    stocks = refresh_current_values(stocks)
-
-            new_pf = {
-                "name": pf_name.strip(),
-                "holder": pf_holder.strip(),
-                "color": PORTFOLIO_COLORS[color_idx],
-                "stocks": stocks,
-                "results": [],
-                "analyzed": False,
-                "pnl_pct": 0,
-            }
-            if "portfolios" not in st.session_state:
-                st.session_state.portfolios = []
-            if len(st.session_state.portfolios) >= MAX_PORTFOLIOS:
-                st.error(f"Maximum {MAX_PORTFOLIOS} portfolios reached. Delete one first.")
-                return
-            st.session_state.portfolios.append(new_pf)
-            _open_portfolio(len(st.session_state.portfolios) - 1)
-            st.session_state.show_add_portfolio = False
-            for k in ["new_pf_name","new_pf_holder","new_pf_color","new_pf_file"]: st.session_state.pop(k, None)
-            if save_portfolios():
-                notify(f"Portfolio '{pf_name.strip()}' created with {len(stocks)} stocks.", "success")
-            if parse_warning:
-                notify(parse_warning, "info")
-            st.rerun()
+    ui.page_header("Add portfolio", "Only needed to keep stocks apart, for example long term and trading")
+    c1, c2 = st.columns(2)
+    name = c1.text_input("Portfolio name", placeholder="Long term", key="new_pf_name")
+    holder = c2.text_input("Whose is it? (optional)", placeholder="Asha", key="new_pf_holder")
+    a, b, _ = st.columns([1, 1, 3])
+    if b.button("Cancel", key="cancel_add_pf", width="stretch"):
+        st.session_state.show_add_portfolio = False
+        st.rerun()
+    if a.button("Create portfolio", key="create_pf_btn", type="primary", width="stretch"):
+        portfolios = st.session_state.portfolios
+        if not name.strip():
+            st.error("Give the portfolio a name."); return
+        if len(portfolios) >= MAX_PORTFOLIOS:
+            st.error(f"You already have {MAX_PORTFOLIOS} portfolios. Delete one first."); return
+        portfolios.append({"name": name.strip(), "holder": holder.strip(), "color": portfolio_color(len(portfolios)), "stocks": [], "results": [], "analyzed": False, "pnl_pct": 0})
+        _open_portfolio(len(portfolios) - 1)
+        if save_portfolios():
+            notify(f"{name.strip()} created. Upload a holdings file, or add stocks with Edit.", "success")
+        st.rerun()
 
 
 # ─────────────────────────────────────────────
@@ -1578,217 +1562,156 @@ def render_add_portfolio_modal():
 def page_overview():
     portfolios = st.session_state.get("portfolios", [])
     if not portfolios:
-        ui.empty("No portfolios yet", "Import your broker's holdings file, or add stocks one by one.")
-        if st.button("Add portfolio", key="empty_add", type="primary"):
-            st.session_state.show_add_portfolio = True
-            st.rerun()
+        ui.empty("No stocks yet", "Upload your Zerodha or Angel One holdings file. The app does the rest.")
+        a, _ = st.columns([1, 4])
+        with a: ui.upload_button("empty_upload", type="primary")
         return
     i = min(st.session_state.get("active_portfolio_idx", 0), len(portfolios) - 1)
     render_portfolio_tab(portfolios[i], i)
 
-def render_ticker_check(pf, pf_idx):
-    """Lets the user confirm guessed tickers, and re-check ones saved by older versions."""
-    doubtful = [i for i, s in enumerate(pf["stocks"]) if s.get("ticker_check")]
-    with st.expander(f"Check {len(doubtful)} ticker(s)" if doubtful else "Check or correct tickers", expanded=bool(doubtful)):
-        if doubtful:
-            st.caption("We couldn't match these companies with certainty. Please confirm or correct each ticker.")
+def apply_stock_rows(old, rows):
+    """(holdings, problem) from the edited table."""
+    out = []
+    for n, r in enumerate(rows, 1):
+        name, ticker, qty, cost = str(r.get("Company") or "").strip(), str(r.get("Ticker") or "").strip().upper(), num(r.get("Qty")), num(r.get("Avg cost"))
+        if not name and not ticker and not qty:
+            continue
+        label = name or ticker or f"Row {n}"
+        if not qty or not cost:
+            return None, f"{label} needs a quantity and an average cost."
+        was = old[int(r["_id"])] if r.get("_id") is not None else {}
+        certain = True
+        if not ticker:
+            ticker, certain = resolve_ticker(name)
+            if not ticker:
+                return None, f"{label} needs a ticker."
+        elif not ticker.endswith((".NS", ".BO")):
+            ticker += ".NS"
+        s = {**was, "name": name or ticker, "ticker": ticker, "broker": r.get("Broker") if r.get("Broker") in BROKER_NAMES else "", "qty": clean_qty(qty), "buy_price": cost,
+             "invested": round(qty * cost, 2) if qty != num(was.get("qty")) or cost != num(was.get("buy_price")) else num(was.get("invested")),
+             "ticker_check": bool(r.get("Check ticker")) if ticker == was.get("ticker") else not certain}
+        if ticker != was.get("ticker"):
+            s.update(ltp=0, market_value=0, prev_close=0, pnl_broker=0, sector="N/A")
+        elif num(s.get("ltp")):
+            s["market_value"] = round(qty * num(s["ltp"]), 2)
         else:
-            st.caption("Use this if a company shows the wrong price.")
-        rows = doubtful or list(range(len(pf["stocks"])))
-        i = st.selectbox("Stock", rows, key=f"tc_sel_{pf_idx}",
-                         format_func=lambda k: f"{pf['stocks'][k]['name']} — {pf['stocks'][k]['ticker']}") if rows else None
-        if i is None:
-            return
-        stock = pf["stocks"][i]
-        new = st.text_input("Ticker", value=stock["ticker"], key=f"tc_val_{pf_idx}_{i}_{stock['ticker']}")
-        c1, c2, _ = st.columns([1, 1, 2])
-        def reset(st_):
-            st_.update({"ltp": 0, "market_value": 0, "pnl_broker": 0})
-        with c1:
-            if st.button("Confirm ticker", key=f"tc_ok_{pf_idx}", type="primary", width='stretch') and new.strip():
-                t = new.strip().upper()
-                if t != stock["ticker"]:
-                    stock["ticker"] = t if t.endswith((".NS", ".BO")) else t + ".NS"
-                    reset(stock)
-                stock["ticker_check"] = False
-                refresh_current_values([stock])
-                pf["results"] = []; pf["analyzed"] = False
-                save_portfolios(); st.rerun()
-        with c2:
-            if st.button("Re-match all", key=f"tc_all_{pf_idx}", width='stretch',
-                         help="Matches every stock again by ISIN and company name. Only certain matches are changed."):
-                changed = []
-                for s_ in pf["stocks"]:
-                    t, certain = resolve_ticker(s_["name"], s_.get("isin", ""))
-                    if certain:
-                        s_["ticker_check"] = False
-                        if t != RENAMED.get(s_["ticker"], s_["ticker"]):
-                            changed.append(f"{s_['name']}: {s_['ticker']} → {t}")
-                            s_["ticker"] = t; reset(s_)
-                refresh_current_values([s_ for s_ in pf["stocks"] if not has_price(s_)])
-                pf["results"] = []; pf["analyzed"] = False
-                notify("Corrected: " + "; ".join(changed) if changed else "No corrections were needed.", "info")
-                save_portfolios(); st.rerun()
+            s["market_value"] = num(was.get("market_value")) if qty == num(was.get("qty")) else 0
+        out.append(s)
+    return out, None
+
+def render_stock_editor(pf, pf_idx):
+    c1, c2 = st.columns(2)
+    name = c1.text_input("Portfolio name", value=pf["name"], key=f"pf_name_{pf_idx}")
+    holder = c2.text_input("Whose is it?", value=pf.get("holder", ""), key=f"pf_holder_{pf_idx}")
+    stocks = pf["stocks"]
+    flagged = any(s.get("ticker_check") for s in stocks)
+    if flagged:
+        st.warning("We weren't certain about the ticked tickers. Correct each one if needed, then clear its tick.")
+    columns = {"Company": ui.col_text(width="medium"), "Ticker": ui.col_text(help="Leave empty to find it from the name"), "Broker": ui.col_pick(BROKER_NAMES),
+               "Qty": ui.col_num(), "Avg cost": ui.col_money()}
+    if flagged:
+        columns["Check ticker"] = st.column_config.CheckboxColumn()
+    key = f"stocks_{pf_idx}"
+    rows = ui.edit_table([{"Company": s["name"], "Ticker": s["ticker"], "Broker": s.get("broker") or None, "Qty": num(s["qty"]), "Avg cost": num(s["buy_price"]),
+                           "Check ticker": bool(s.get("ticker_check")), "_id": i} for i, s in enumerate(stocks)], columns, key=key,
+                         view_kinds={"Qty": "qty", "Avg cost": "money"}, dirty=name != pf["name"] or holder != pf.get("holder", ""))
+    if rows is not None:
+        new, problem = apply_stock_rows(stocks, rows)
+        if problem or not name.strip():
+            st.error(problem or "Give the portfolio a name."); return
+        pf.update(name=name.strip(), holder=holder.strip(), stocks=new, results=[], analyzed=False)
+        refresh_current_values([s for s in new if not has_price(s)])
+        if save_portfolios():
+            ui.edited(key); st.session_state[f"edit_pf_{pf_idx}"] = False
+        st.rerun()
+    with st.expander("More"):
+        if st.button("Match all tickers again", key=f"tc_all_{pf_idx}", help="Uses ISIN and company name. Only certain matches are changed."):
+            changed = []
+            for s in stocks:
+                t, certain = resolve_ticker(s["name"], s.get("isin", ""))
+                if certain:
+                    s["ticker_check"] = False
+                    if t != RENAMED.get(s["ticker"], s["ticker"]):
+                        changed.append(f"{s['name']}: {s['ticker']} → {t}")
+                        s.update(ticker=t, ltp=0, market_value=0, prev_close=0)
+            refresh_current_values([s for s in stocks if not has_price(s)])
+            pf["results"], pf["analyzed"] = [], False
+            notify("Corrected: " + "; ".join(changed) if changed else "No corrections were needed.", "info")
+            save_portfolios(); ui.edited(key); st.rerun()
+        sure = st.checkbox(f"Delete {pf['name']} and its {len(stocks)} stocks. This can't be undone.", key=f"sure_del_{pf_idx}")
+        if st.button("Delete portfolio", key=f"yes_del_{pf_idx}", disabled=not sure):
+            st.session_state.portfolios.pop(pf_idx)
+            st.session_state.active_portfolio_idx = max(0, pf_idx - 1)
+            st.session_state[f"edit_pf_{pf_idx}"] = False
+            save_portfolios(); st.rerun()
 
 def render_portfolio_tab(pf, pf_idx):
     stocks, results = pf.get("stocks", []), pf.get("results", [])
-    inv, value, pnl, pnl_pct, unpriced = portfolio_totals(stocks)
+    editing = f"edit_pf_{pf_idx}"
 
-    head, b1, b2, b3 = st.columns([4, 1.3, 1.3, 1], vertical_alignment="center")
+    head, b1, b2, b3, b4 = st.columns([3.4, 1.1, 1, 1.4, 1.2], vertical_alignment="center")
     with head:
-        ui.page_header(pf["name"], " · ".join(x for x in (pf.get("holder", "").strip(), f"{len(stocks)} holdings", prices_as_of(stocks)) if x))
-    with b1:
-        analyze = st.button("Re-analyze" if results else "Analyze", icon=":material/query_stats:", key=f"analyze_{pf_idx}",
-                            type="primary", width="stretch", disabled=not stocks)
-    with b2:
+        ui.page_header(pf["name"], " · ".join(x for x in (pf.get("holder", "").strip(), f"{len(stocks)} stocks", prices_as_of(stocks)) if x))
+    with b1: ui.upload_button(f"import_stocks_{pf_idx}")
+    b2.button("Done" if st.session_state.get(editing) else "Edit", icon=":material/edit:", key=f"edit_btn_{pf_idx}", width="stretch",
+              on_click=lambda: st.session_state.update({editing: not st.session_state.get(editing)}))
+    with b3:
         refresh_prices_button(stocks, f"refresh_{pf_idx}")
-    with b3, st.popover("Manage", width="stretch"):
-        if st.button("Add stock", icon=":material/add:", key=f"add_stock_{pf_idx}", width="stretch", type="tertiary"):
-            st.session_state[f"show_add_stock_{pf_idx}"] = True
-        if st.button("Import holdings", icon=":material/upload_file:", key=f"import_stocks_{pf_idx}", width="stretch", type="tertiary"):
-            st.session_state[f"show_import_stocks_{pf_idx}"] = True
-        if st.button("Load sample data", icon=":material/dataset:", key=f"sample_{pf_idx}", width="stretch", type="tertiary"):
-            st.session_state[f"confirm_replace_{pf_idx}"] = "sample"
-        if st.button("Clear holdings", icon=":material/backspace:", key=f"clear_{pf_idx}", width="stretch", type="tertiary"):
-            st.session_state[f"confirm_replace_{pf_idx}"] = "clear"
-        if st.button("Delete portfolio", icon=":material/delete:", key=f"del_pf_{pf_idx}", width="stretch", type="tertiary"):
-            st.session_state[f"confirm_del_{pf_idx}"] = True
+    analyze = b4.button("Analyze", icon=":material/query_stats:", key=f"analyze_{pf_idx}", type="primary", width="stretch", disabled=not stocks,
+                        help="Scores each stock on trend, fundamentals, ownership, peers and price history")
 
-    action = st.session_state.get(f"confirm_replace_{pf_idx}")
-    if action:
-        if stocks:
-            st.warning(f"This removes the {len(stocks)} holdings now in this portfolio"
-                       + (" and loads sample data instead." if action == "sample" else ".") + " This cannot be undone.")
-        else:
-            st.info("Load sample holdings into this portfolio?" if action == "sample" else "This portfolio is already empty.")
-        ra, rb, _ = st.columns([1,1,3])
-        with ra:
-            if st.button("Yes, continue", key=f"yes_replace_{pf_idx}", type="primary"):
-                pf["stocks"] = [dict(d) for d in DEFAULT_PORTFOLIO] if action == "sample" else []
-                pf["results"] = []; pf["analyzed"] = False
-                if action == "sample":
-                    refresh_current_values(pf["stocks"])
-                st.session_state.pop(f"confirm_replace_{pf_idx}", None)
-                save_portfolios()
-                st.rerun()
-        with rb:
-            if st.button("Cancel", key=f"no_replace_{pf_idx}"):
-                st.session_state.pop(f"confirm_replace_{pf_idx}", None)
-                st.rerun()
-
-    # Delete confirmation
-    if st.session_state.get(f"confirm_del_{pf_idx}"):
-        st.markdown(f'<div class="warn-block">Delete portfolio <b>{_esc(pf.get("name",""))}</b>? This cannot be undone.</div>', unsafe_allow_html=True)
-        dc1, dc2, _ = st.columns([1,1,3])
-        with dc1:
-            if st.button("Delete portfolio", key=f"yes_del_{pf_idx}", type="primary"):
-                portfolios = st.session_state.get("portfolios", [])
-                portfolios.pop(pf_idx)
-                st.session_state.portfolios = portfolios
-                st.session_state.active_portfolio_idx = max(0, pf_idx - 1)
-                st.session_state.pop(f"confirm_del_{pf_idx}", None)
-                save_portfolios()
-                st.rerun()
-        with dc2:
-            if st.button("Cancel", key=f"no_del_{pf_idx}"):
-                st.session_state.pop(f"confirm_del_{pf_idx}", None)
-                st.rerun()
-
-    if st.session_state.get(f"show_import_stocks_{pf_idx}"):
-        with st.expander("Import holdings", expanded=True):
-            imp_broker = st.selectbox("Which file are you uploading?", list(BROKER_FORMATS), key=f"imp_broker_{pf_idx}")
-            imp_file = st.file_uploader("Holdings file", type=["xlsx", "csv"], key=f"imp_file_{pf_idx}")
-            ui.format_downloads(STOCK_FORMATS, f"imp{pf_idx}")
-            replace = True
-            if stocks:
-                replace = st.radio("What should happen to the holdings already here?", [True, False], key=f"imp_mode_{pf_idx}",
-                    format_func=lambda r: "Replace them with this file" if r else "Update matching stocks and keep the rest",
-                    captions=["For a full, up-to-date export. Stocks you have sold disappear.", "For a second broker, or a file with only some of your stocks."])
-            ic1, ic2, _ = st.columns([1,1,3])
-            with ic1:
-                if st.button("Import", key=f"do_import_{pf_idx}", type="primary"):
-                    if imp_file is None:
-                        st.error("Choose a file first.")
-                    else:
-                        try:
-                            fbytes = imp_file.getvalue()
-                            if imp_file.name.lower().endswith(".csv"):
-                                parsed, err = parse_broker_file(fbytes, imp_file.name, "generic")
-                            else:
-                                parsed, err = parse_broker_file(fbytes, imp_file.name, BROKER_FORMATS[imp_broker])
-                            warn = None
-                            if err and str(err).startswith("__WARN__"):
-                                warn = err.replace("__WARN__", "").strip(); err = None
-                            if err:
-                                st.error(f"{err}")
-                            else:
-                                new_stocks, done = merge_holdings(pf["stocks"], parsed or [], replace)
-                                if new_stocks:
-                                    with st.spinner(f"Fetching live prices for {len(new_stocks)} stocks…"):
-                                        new_stocks = refresh_current_values(new_stocks)
-                                pf["stocks"] = new_stocks
-                                pf["results"] = []; pf["analyzed"] = False
-                                if save_portfolios():
-                                    gone, n_gone = done["not_in_file"], len(done["not_in_file"])
-                                    names = ", ".join(gone[:6]) + (f" and {n_gone - 6} more" if n_gone > 6 else "")
-                                    notify(f"{pf['name']}: {done['added']} added, {done['updated']} updated."
-                                           + (f" {'Removed' if replace else 'Kept'}, not in the file: {names}." if gone else ""), "success")
-                                if warn: notify(warn, "info")
-                                st.session_state[f"show_import_stocks_{pf_idx}"] = False
-                                st.rerun()
-                        except Exception:
-                            _log.error("Import failed", exc_info=True)
-                            st.error("That file could not be imported. Please check it and try again.")
-            with ic2:
-                if st.button("Cancel", key=f"cancel_import_{pf_idx}"):
-                    st.session_state[f"show_import_stocks_{pf_idx}"] = False
-                    st.rerun()
-
-    if st.session_state.get(f"show_add_stock_{pf_idx}"):
-        with st.expander("Add a stock", expanded=True):
-            ac1,ac2,ac3,ac4,ac5 = st.columns([2,2,1,1,1], vertical_alignment="bottom")
-            with ac1: new_tick = st.text_input("Ticker (.NS)", placeholder="RELIANCE.NS", key=f"nt_{pf_idx}")
-            with ac2: new_nm   = st.text_input("Name", placeholder="Reliance Industries", key=f"nn_{pf_idx}")
-            with ac3: new_qt   = st.number_input("Qty", min_value=0.001, value=10.0, step=1.0, format="%g", key=f"nq_{pf_idx}")
-            with ac4: new_pr   = st.number_input("Avg Price ₹", min_value=0.01, value=100.0, key=f"np_{pf_idx}")
-            with ac5:
-                if st.button("Add", key=f"do_add_{pf_idx}", type="primary", width="stretch"):
-                    if new_tick:
-                        inv = new_qt * new_pr
-                        pf["stocks"].append({
-                            "ticker":new_tick.strip().upper(),"name":new_nm or new_tick,
-                            "qty":clean_qty(new_qt),"buy_price":new_pr,"invested":inv,
-                            "market_value":0,"pnl_broker":0,"sector":"N/A","ltp":0,"market_cap_type":"N/A",
-                        })
-                        refresh_current_values(pf["stocks"][-1:])
-                        pf["results"] = []; pf["analyzed"] = False
-                        st.session_state[f"show_add_stock_{pf_idx}"] = False
-                        save_portfolios()
-                        st.rerun()
-
-    if not stocks:
-        ui.empty("This portfolio is empty", "Open Manage to import holdings or add a stock.")
+    if st.session_state.get(editing):
+        render_stock_editor(pf, pf_idx)
         return
-
+    if not stocks:
+        ui.empty("This portfolio is empty", "Upload a holdings file, or add stocks one by one with Edit.")
+        return
     if analyze:
         run_analysis(pf)
 
-    day, day_pct = day_change(stocks)
-    best = max(stocks, key=lambda s: (holding_value(s) / num(s.get("invested")) if num(s.get("invested")) else 0))
-    ui.kpis([
-        ("Current value", ui.money(value), "", ""),
-        ("Invested", ui.money(inv), "", ""),
-        ("Total P&L", ui.money(pnl, True), ui.pct(pnl_pct), ui.tone(pnl)),
-        ("Last session", ui.money(day, True) if day is not None else "—", ui.pct(day_pct) if day is not None else "Refresh prices to see this", ui.tone(day)),
-        ("Best performer", best["name"][:18], ui.pct((holding_value(best) / num(best["invested"]) - 1) * 100) if num(best.get("invested")) else "", ""),
-    ])
+    brokers = sorted({s.get("broker") or "No broker" for s in stocks})
+    shown = stocks
+    if len(brokers) > 1:
+        pick = st.segmented_control("Broker", ["All", *brokers], default="All", key=f"broker_{pf_idx}", label_visibility="collapsed") or "All"
+        if pick != "All":
+            shown = [s for s in stocks if (s.get("broker") or "No broker") == pick]
+    inv, value, pnl, pnl_pct, unpriced = portfolio_totals(shown)
+    day, day_pct = day_change(shown)
+    ui.kpis([("Current value", ui.money(value), "", ""), ("Invested", ui.money(inv), "", ""), ("Total P&L", ui.money(pnl, True), ui.pct(pnl_pct), ui.tone(pnl)),
+             ("Last session", ui.money(day, True) if day is not None else "—", ui.pct(day_pct) if day is not None else "Refresh prices to see this", ui.tone(day))])
     unpriced_note(unpriced)
-    ui.table(holding_rows([pf]), HOLDING_KINDS, key=f"holdings_{pf_idx}")
-    render_ticker_check(pf, pf_idx)
+    doubtful = sum(1 for s in shown if s.get("ticker_check"))
+    if doubtful:
+        st.warning(f"{doubtful} ticker{'s need' if doubtful > 1 else ' needs'} checking. Open Edit to confirm.")
+    rows = holding_rows([{**pf, "stocks": shown}])
+    if not st.toggle("All columns", key=f"all_cols_{pf_idx}"):
+        keep = ("Company", "Broker", "Qty", "Avg cost", "Price", "Value", "P&L", "P&L %", "Score", "Signal")
+        rows = [{k: r[k] for k in keep if k in r} for r in rows]
+    ui.table(rows, HOLDING_KINDS, key=f"holdings_{pf_idx}")
+    if st.toggle("Compare with Nifty 50", key=f"nifty_{pf_idx}"):
+        render_nifty(shown)
     if results:
         render_portfolio_results(results, pf, pf_idx)
-    else:
-        st.caption("Analyze scores each holding on trend, fundamentals, ownership, peers and price history. Allow a few seconds per stock.")
+
+def render_nifty(stocks):
+    from equitex.market import basket_vs_nifty
+    with st.spinner("Comparing with Nifty 50…"):
+        df, share, left_out = basket_vs_nifty([(s["name"], RENAMED.get(s["ticker"], s["ticker"]), num(s["qty"]), holding_value(s)) for s in stocks])
+    if df is None:
+        st.info("Price history isn't available right now. Please try again in a moment."); return
+    ui.section("Your stocks and Nifty 50, past year", "Both start at 100, without dividends")
+    fig = go.Figure()
+    for name, color in (("Your stocks", ui.SERIES[0]), ("Nifty 50", ui.SERIES[3])):
+        fig.add_trace(go.Scatter(x=df.index, y=df[name], name=name, mode="lines", line=dict(color=color, width=2), hovertemplate="%{y:.1f}"))
+    ui.plot(fig, height=300, key="nifty_chart")
+    cells = []
+    for label, days in (("1 month", 30), ("3 months", 91), ("6 months", 182), ("1 year", 370)):
+        part = df[df.index >= df.index[-1] - pd.Timedelta(days=days)]
+        mine, nifty = [(part[c].iloc[-1] / part[c].iloc[0] - 1) * 100 for c in df]
+        cells.append((label, ui.pct(mine), f"Nifty 50 {ui.pct(nifty)}", ui.tone(round(mine - nifty, 1))))
+    ui.kpis(cells)
+    st.caption("Green means ahead of Nifty 50, red means behind. This shows how the stocks you hold today moved, not your own return, because buying dates aren't recorded."
+               + (f" Left out, no full year of prices: {', '.join(left_out[:6])}." if left_out else ""))
 
 def run_analysis(pf):
     stocks = pf["stocks"]
@@ -1831,7 +1754,7 @@ def open_in_analyzer(r):
     st.session_state.az_ticker = r["ticker"]
     st.session_state.az_result = {**r, "company_name": r["name"], "commentary": generate_commentary(
         r["info"], r["df"], r["tech_s"], r["fund_s"], r["score_100"], r["cagr"], r["bp"], r["sent_label"])}
-    st.session_state._pf_tab = "Analyzer"
+    st.session_state._pf_tab = "Research"
 
 def render_portfolio_results(results, pf, pf_idx):
     good = [r for r in results if not r.get("error")]
@@ -1955,11 +1878,12 @@ SPANS = {"1M": 30, "3M": 91, "6M": 182, "1Y": 365, "2Y": 730, "5Y": 1826}
 @st.fragment
 def render_chart_panel(R, ticker):
     """A fragment: changing the range or view redraws only the chart."""
-    a, b, c, d = st.columns([2.4, 2.8, 1, 1], vertical_alignment="center")
+    a, b, _ = st.columns([2.4, 1.2, 3], vertical_alignment="center")
     with a: span = st.segmented_control("Range", list(SPANS), default="1Y", key="chart_tf", label_visibility="collapsed") or "1Y"
-    with b: view = st.segmented_control("Averages", VIEWS, default=VIEWS[0], key="chart_term", label_visibility="collapsed") or VIEWS[0]
-    with c: levels = st.checkbox("Levels", value=True, key="chart_sr", help="Support (S) and resistance (R) from past turning points")
-    with d: fib = st.checkbox("Fibonacci", key="chart_fib")
+    with b, st.popover("Chart options", width="stretch"):
+        view = st.radio("Moving averages", VIEWS, key="chart_term")
+        levels = st.checkbox("Support and resistance", value=True, key="chart_sr")
+        fib = st.checkbox("Fibonacci levels", key="chart_fib")
     df = R["df"]
     if SPANS[span] > 700:                          # scoring uses 2 years; longer charts need more
         longer, _, err = fetch_stock_data_cached(ticker, "5y")
@@ -1996,19 +1920,21 @@ def render_stock_report(R, ticker):
              ("Debt / equity", f"{g('debtToEquity'):.0f}%" if g("debtToEquity") is not None else "—", "", ""),
              ("Revenue growth", pc(g("revenueGrowth")), "Year on year", ""), ("Market cap", inr_short(g("marketCap")) if g("marketCap") else "—", "", ""),
              ("52-week range", f"{year.min():,.0f} – {year.max():,.0f}", "", "")])
-    t = ui.tabs(["Chart", "Score", "Peers", "Dividends", "Levels", "News", "Summary"], "az_tabs")
-    if t[0].open: render_chart_panel(R, ticker)
-    if t[1].open: _report_score(R)
-    if t[2].open: _report_peers(R, info)
-    if t[3].open: _report_dividends(R.get("div_data"))
-    if t[4].open: _report_levels(R, price)
-    if t[5].open:
-        heads = R.get("headlines", [])
-        st.caption("Tone is judged from positive and negative words in each headline.")
-        ui.rows([f"{headline_tag(h)}<b>{_esc(h)}</b>" for h in heads] or ["No recent headlines were found for this stock."])
-    if t[6].open:
+    t = ui.tabs(["Chart", "Score and peers", "Dividends", "News and summary"], "az_tabs")
+    if t[0].open:
+        render_chart_panel(R, ticker)
+        ui.section("Price levels")
+        _report_levels(R, price)
+    if t[1].open:
+        _report_score(R)
+        ui.section("Against peers")
+        _report_peers(R, info)
+    if t[2].open: _report_dividends(R.get("div_data"))
+    if t[3].open:
         text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", _esc(R.get("commentary") or "Not available.")).replace(chr(10) * 2, "<br><br>")
         st.markdown(f'<div class="info-block" style="font-size:14px;max-width:78ch;line-height:1.7">{text}</div>', unsafe_allow_html=True)
+        ui.section("Recent news", "Tone is judged from positive and negative words")
+        ui.rows([f"{headline_tag(h)}<b>{_esc(h)}</b>" for h in R.get("headlines", [])] or ["No recent headlines were found for this stock."])
         if g("longBusinessSummary"):
             ui.section("About the company")
             st.markdown(f'<div style="font-size:14px;max-width:78ch;line-height:1.7;color:var(--text-secondary)">{_esc(g("longBusinessSummary")[:2000])}</div>', unsafe_allow_html=True)
@@ -2069,39 +1995,12 @@ def _report_levels(R, price):
              ("Price in 3 years at that rate", f"₹{R['proj_3y']:,.0f}", "An illustration, not a forecast", "")])
 
 
-def page_compare():
-    portfolios = [pf for pf in st.session_state.get("portfolios", []) if pf.get("stocks")]
-    if len(portfolios) < 2:
-        ui.empty("Nothing to compare yet", "Add a second portfolio with holdings to see them side by side."); return
-    rows = []
-    for pf in portfolios:
-        inv, val, pnl, p, _ = portfolio_totals(pf["stocks"])
-        good = [r for r in pf.get("results", []) if not r.get("error")]
-        roes = [r["roe"] for r in good if r.get("roe")]
-        top = max(pf["stocks"], key=holding_value)
-        rows.append({"Portfolio": pf["name"], "Holder": pf.get("holder", ""), "Holdings": len(pf["stocks"]), "Invested": inv, "Value": val, "P&L": pnl,
-                     "P&L %": p, "Largest holding": top["name"], "Its weight": holding_value(top) / val * 100 if val else None,
-                     "Avg score": avg_score_of(good), "Avg ROE": np.mean(roes) * 100 if roes else None})
-    ui.table(rows, {"Holdings": "int", "Invested": "money", "Value": "money", "P&L": "gain", "P&L %": "change", "Its weight": "pct", "Avg score": "int", "Avg ROE": "pct"}, key="cmp_table")
-    ui.section("Return on cost")
-    fig = go.Figure(go.Bar(y=[r["Portfolio"] for r in rows], x=[r["P&L %"] for r in rows], orientation="h", width=.45,
-                           marker_color=[ui.UP if r["P&L %"] >= 0 else ui.DOWN for r in rows], text=[ui.pct(r["P&L %"]) for r in rows],
-                           textposition="outside", cliponaxis=False, hovertemplate="%{x:.1f}%<extra></extra>"))
-    span = max(abs(r["P&L %"]) for r in rows) or 1
-    low = min(r["P&L %"] for r in rows)
-    fig.update_xaxes(visible=False, range=[-span * 1.25 if low < 0 else 0, span * 1.25])
-    fig.update_yaxes(showgrid=False)
-    ui.plot(fig, height=40 + 44 * len(rows), legend=False, key="cmp_chart")
-    ui.section("All holdings")
-    ui.table(holding_rows(portfolios, True), HOLDING_KINDS, key="cmp_all")
-
-
 # ═══════════════════════════════════════════════════════════════════
 # PAGE: DASHBOARD — unified overview of everything
 # ═══════════════════════════════════════════════════════════════════
 def page_dashboard():
     from equitex.core import ASSET_GROUPS, asset_group
-    from equitex.finance import _budget_summary, current_funds, current_month_key, get_month_budget, get_profile, net_worth_summary
+    from equitex.finance import _budget_summary, current_funds, current_month_key, get_month_budget, get_profile, maturity_text, net_worth_summary, record_net_worth, upcoming_maturities
     portfolios = st.session_state.get("portfolios", [])
     stocks = [s for pf in portfolios for s in pf.get("stocks", [])]
     profile = get_profile()
@@ -2116,6 +2015,17 @@ def page_dashboard():
         groups[asset_group(a.get("type"))] += num(a.get("value"))
     ui.hero("Family net worth", ui.short(nw["net"]), f"Assets {ui.short(nw['gross'])} · Loans {ui.short(nw['loans'])}",
             [(g, v, ui.SERIES[i]) for i, (g, v) in enumerate(groups.items()) if v > 0])
+
+    if nw["gross"]:
+        history = record_net_worth(nw["net"])
+        ui.section("Net worth over time", "Recorded each day you open the app" if len(history) > 1 else "")
+        if len(history) > 1:
+            fig = go.Figure(go.Scatter(x=[d for d, _ in history], y=[v / 1e5 for _, v in history], mode="lines+markers" if len(history) < 15 else "lines",
+                                       line=dict(color=ui.SERIES[0], width=2), hovertemplate=None if ui.hidden() else "₹%{y:,.2f} L<extra></extra>", hoverinfo="skip" if ui.hidden() else None))
+            fig.update_yaxes(title_text="₹ lakh", showticklabels=not ui.hidden()); fig.update_xaxes(type="date", tickformat="%d %b", nticks=8)
+            ui.plot(fig, height=220, legend=False, key="nw_chart")
+        else:
+            st.caption("Recording started today. The chart appears tomorrow and grows each day you open the app.")
 
     inv, val, pnl, pnl_pct, unpriced = portfolio_totals(stocks)
     day, day_pct = day_change(stocks)
@@ -2135,26 +2045,29 @@ def page_dashboard():
     with left:
         ui.section("Holdings", f"{len(stocks)} stocks in {len(portfolios)} portfolio{'s' if len(portfolios) != 1 else ''}")
         if stocks:
-            keep = ("Company", "Portfolio", "Price", "Day", "Value", "Weight", "P&L", "P&L %")      # full detail is on the Portfolio page
+            keep = ("Company", "Portfolio", "Broker", "Price", "Day", "Value", "Weight", "P&L", "P&L %")      # full detail is on the Stocks page
             ui.table([{k: r[k] for k in keep if k in r} for r in holding_rows(portfolios, len(portfolios) > 1)], HOLDING_KINDS, key="dash_holdings", max_rows=12)
         else:
-            ui.empty("No stocks yet", "Import your broker's holdings file to start.")
-            if st.button("Add portfolio", key="dash_add", type="primary"):
-                st.session_state.show_add_portfolio = True
-                st.rerun()
+            ui.empty("No stocks yet", "Upload your broker's holdings file to start.")
+            ui.upload_button("dash_add", type="primary")
     with right:
         ui.section("Needs attention")
-        notes = []
+        notes = [f"<span><b>{_esc(n)}</b> {maturity_text(d)}, {ui.short(v)}</span>" for d, n, v in upcoming_maturities(profile)[:4]]
         for s_ in stocks:
             w = holding_value(s_) / val * 100 if val else 0
             if w > 20 and len(stocks) > 1: notes.append(f"<span><b>{_esc(s_['name'])}</b> is {w:.0f}% of your stocks</span>")
         doubtful = sum(1 for s_ in stocks if s_.get("ticker_check"))
-        if doubtful: notes.append(f"<span><b>{doubtful} ticker{'s' if doubtful > 1 else ''}</b> to confirm on the Portfolio page</span>")
+        if doubtful: notes.append(f"<span><b>{doubtful} ticker{'s' if doubtful > 1 else ''}</b> to confirm: open Stocks, then Edit</span>")
         emi = sum(num(l.get("emi")) for l in profile.get("loan_list", []))
         if income and emi / income > .4: notes.append(f"<span><b>EMIs</b> take {emi / income * 100:.0f}% of this month's income</span>")
         if income and surplus < 0: notes.append("<span><b>This month's budget</b> is more than your income</span>")
+        regular = [f for f in funds if "regular" in str(f.get("name", "")).lower()]
+        if regular: notes.append(f"<span><b>{len(regular)} regular-plan fund{'s' if len(regular) > 1 else ''}</b> worth {ui.short(sum(fund_value(f) for f in regular))}. Regular plans include a distributor commission; direct plans don't</span>")
         if not profile.get("self_name"): notes.append("<span><b>Your profile</b> isn't filled in yet. See Wealth, Profile</span>")
-        ui.rows(notes[:6] or ["Nothing right now."])
+        ui.rows(notes[:8] or ["Nothing right now."])
+        if len(portfolios) > 1:
+            ui.section("Portfolios")
+            ui.table([{"Portfolio": pf["name"], "Value": t[1], "P&L %": t[3]} for pf in portfolios for t in (portfolio_totals(pf["stocks"]),)], {"Value": "money", "P&L %": "change"}, key="pf_table")
         if income:
             ui.section("This month")
             ui.bars([("Spent", spent, ui.short(spent)), ("Saved", saved, ui.short(saved)), ("Left", max(0, surplus), ui.short(surplus))], scale=income)
@@ -2190,9 +2103,6 @@ def page_settings():
                     notify(msg, "success" if ok else "error")
                     st.rerun()
 
-    ui.section("File formats for importing")
-    ui.format_downloads((*STOCK_FORMATS, "mf"), "set", "Every file this app can import. Each one has a sheet to fill in and a guide with an example.")
-
     ui.section("Delete all data")
     st.caption("Removes every portfolio, your wealth profile, budgets and mutual funds. Your login stays. This can't be undone.")
     sure = st.checkbox("I understand that this can't be undone", key="confirm_delete_all")
@@ -2211,18 +2121,9 @@ def page_settings():
 def page_portfolio():
     if "_pf_tab" in st.session_state:
         st.session_state.pf_tabs = st.session_state.pop("_pf_tab")
-    t = ui.tabs(["Stocks", "Mutual funds", "Analyzer", "Compare"], "pf_tabs")
-    def run(fn, label):
-        try:
-            fn()
-        except Exception:
-            _report_error(label)
-    if t[0].open: run(page_overview, "Stocks")
-    if t[1].open:
-        if _MF_AVAILABLE: run(page_mf_portfolio, "Mutual funds")
-        else: st.warning("The mutual fund module is currently unavailable.")
-    if t[2].open: run(page_analyzer, "Analyzer")
-    if t[3].open: run(page_compare, "Compare")
+    t = ui.tabs(["My stocks", "Research"], "pf_tabs")
+    if t[0].open: page_overview()
+    if t[1].open: page_analyzer()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2232,9 +2133,8 @@ def page_wealth():
     """Wealth: Overview, Profile, Assets, Liabilities, Goals, Projections."""
     from equitex.finance import (
         get_profile, render_overview_section, render_profile_section,
-        render_assets_section, render_liabilities_section,
-        render_goals_section, render_projections_section,
-        render_template_import_inner, render_wealth_holdings_section
+        render_assets_section, render_deposits_section, render_liabilities_section,
+        render_goals_section, render_projections_section
     )
 
     p = get_profile()
@@ -2246,22 +2146,16 @@ def page_wealth():
             eyebrow += f" + {p.get('spouse_name')}"
     ui.page_header("Wealth", eyebrow if p.get("self_name") else "")
 
-    wtabs = ui.tabs(["Overview", "Assets", "Liabilities", "Goals", "Projections", "Profile"], "w_tabs")
-    if wtabs[0].open:
-        render_overview_section()
-    if wtabs[5].open:
-        render_profile_section()
-        render_template_import_inner()
-        st.caption("For a full backup of portfolios, wealth profile and mutual funds together, use Settings.")
-    if wtabs[1].open:
-        render_assets_section()
-        render_wealth_holdings_section()
-    if wtabs[2].open:
-        render_liabilities_section()
-    if wtabs[3].open:
+    t = ui.tabs(["Overview", "Assets", "Deposits", "Loans", "Future", "Profile"], "w_tabs")
+    if t[0].open: render_overview_section()
+    if t[1].open: render_assets_section()
+    if t[2].open: render_deposits_section()
+    if t[3].open: render_liabilities_section()
+    if t[4].open:
         render_goals_section()
-    if wtabs[4].open:
         render_projections_section()
+    if t[5].open:
+        render_profile_section()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2309,7 +2203,6 @@ def page_ai_advisor():
 # ─────────────────────────────────────────────
 # PORTFOLIO PERSISTENCE — per-user, via equitex.store (Supabase)
 # ─────────────────────────────────────────────
-MAX_PORTFOLIOS = 5
 
 def _strip_for_storage(portfolios):
     """Return a JSON-safe copy — no DataFrames, no yfinance info dicts."""
@@ -2326,11 +2219,11 @@ def _strip_for_storage(portfolios):
         })
     return safe
 
-def save_portfolios():
+def save_portfolios(quiet=False):
     """Write current portfolios to the logged-in user's own row. True if stored."""
     from equitex.store import save_portfolios as _store_save
     data = _strip_for_storage(st.session_state.get("portfolios", []))
-    return _store_save(data)
+    return _store_save(data, quiet)
 
 def render_storage_restore():
     """Load the logged-in user's portfolios on first run of the session."""
@@ -2359,14 +2252,16 @@ def render_load_error():
 def main():
     st.set_page_config(
         page_title="EQUITEX PRO · Indian Equity Intelligence",
-        page_icon="",
+        page_icon=":material/monitoring:",
         layout="wide",
         initial_sidebar_state="expanded"
     )
     from equitex.store import begin_run, ensure_loaded, render_flash, render_login_gate
     begin_run()
     if "_nav_to" in st.session_state:
-        st.session_state.main_nav = st.session_state.pop("_nav_to")
+        page = st.session_state.pop("_nav_to")
+        st.session_state.main_nav = next(l for l in NAV_LABELS if l.endswith(page))
+        st.session_state.show_add_portfolio = False
     defaults = {
         "portfolios": [], "active_portfolio_idx": 0,
         "show_add_portfolio": False, "main_nav": NAV_LABELS[0],
@@ -2388,6 +2283,7 @@ def main():
     if _FA_AVAILABLE:
         from equitex.finance import fa_load
         fa_load()
+    auto_refresh()
 
     try:
         page = render_navbar()
@@ -2406,8 +2302,14 @@ def main():
         if "Dashboard" in page:
             _safe_run(page_dashboard, "Dashboard")
 
-        elif "Portfolio" in page:
-            _safe_run(page_portfolio, "Portfolio")
+        elif "Stocks" in page:
+            _safe_run(page_portfolio, "Stocks")
+
+        elif "Mutual funds" in page:
+            if _MF_AVAILABLE:
+                _safe_run(page_mf_portfolio, "Mutual funds")
+            else:
+                st.error("The Mutual funds module could not be loaded. Please contact the app owner.")
 
         elif "Wealth" in page:
             if _FA_AVAILABLE:
@@ -2423,6 +2325,10 @@ def main():
 
         elif "AI Advisor" in page:
             _safe_run(page_ai_advisor, "AI Advisor")
+
+        elif "Upload" in page:
+            from equitex.upload import page_upload
+            _safe_run(page_upload, "Upload")
 
         elif "Settings" in page:
             _safe_run(page_settings, "Settings")

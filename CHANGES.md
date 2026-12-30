@@ -105,3 +105,33 @@ mf_module.py, supabase_setup.sql, CHANGES.md (the last two are now in `docs`).
 
 - Importing holdings into a portfolio now replaces the old ones instead of adding to them. A second choice updates matching stocks and keeps the rest.
 - A file with no holdings never removes anything. Tickers you confirmed are kept.
+
+---
+
+# Release: simpler app, brokers, editing in tables
+
+- Every stock shows its broker. Importing a file updates only that broker's stocks. Filter by broker on the Stocks page.
+- Assets, loans, goals, budget, stocks and funds are edited in their own table. The separate add/edit forms are gone.
+- Mutual funds has its own menu entry. Fewer tabs: Stocks 2 (was 4 with funds), Research 4 (was 7), Mutual funds 3 (was 5), Wealth 5 (was 6), Budget entries in one table (was 4 tabs).
+- Net worth is recorded once a day and charted on the Dashboard.
+- "Needs attention" points out regular-plan funds.
+- Removed: Compare tab (a portfolio table is on the Dashboard), sample data, Clear holdings, colour tag.
+
+---
+
+# Release: deposits
+
+- New Wealth, Deposits tab for FDs and RDs: value today, value at maturity, totals by account, and what matures in the next 60 days. Maturities within 30 days also show on the Dashboard.
+- One Excel for all deposits: download it (blank, or with your data), change it, upload it. Accounts and RD names in the file are replaced; the rest stays.
+- FDs moved out of the Assets table into Deposits.
+
+---
+
+# Release: one Upload page, Nifty 50, automatic prices
+
+- New Upload page: drop one or more files (Zerodha, Angel One, other broker, mutual fund Excel, CAS PDF, FD/RD). The app recognises each one and replaces the right data. All other upload boxes are gone, except restoring a backup in Settings.
+- All templates are on the Upload page. The deposits template has a new sheet for money lent.
+- Prices and NAVs update by themselves once per visit.
+- Compare your stocks and your funds with the Nifty 50.
+- Estimated gold price for gold in Assets.
+- An FD that only moved to another account name is recognised and not duplicated.

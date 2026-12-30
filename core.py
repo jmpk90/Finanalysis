@@ -76,7 +76,7 @@ def to_date(v):
         return v.date()
     if isinstance(v, _dt.date):
         return v
-    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y"):
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d/%m/%y", "%d-%m-%y", "%d-%b-%y", "%b-%y", "%b-%Y", "%b %Y", "%m/%Y"):
         try:
             return _dt.datetime.strptime(str(v).strip(), fmt).date()
         except ValueError:
@@ -123,18 +123,17 @@ def xirr(flows):
     return (lo + hi) / 2 * 100
 
 
-def fund_xirr(f, today=None):
-    """(xirr %, basis). basis: 'transactions' (exact), 'estimate' (from the start
-    date and SIP amount), or None when no dates are known."""
+def fund_flows(f, today=None):
+    """(dated cash flows with money in negative, basis). basis: 'transactions' (exact),
+    'estimate' (from the start date and SIP amount), or None when no dates are known."""
     today = today or _dt.date.today()
-    cur, inv, sip = fund_value(f), num(f.get("invested")), num(f.get("sip"))
     if f.get("flows"):
-        r = xirr([tuple(x) for x in f["flows"]] + [(today, cur)])
-        if r is not None:
-            return r, "transactions"
+        flows = [(to_date(d), num(a)) for d, a in f["flows"]]
+        if all(d for d, _ in flows): return flows, "transactions"
+    inv, sip = num(f.get("invested")), num(f.get("sip"))
     since = to_date(f.get("since_date")) if f.get("since_date") else None
-    if not since or inv <= 0 or cur <= 0 or (today - since).days < 30:
-        return None, None
+    if not since or inv <= 0 or fund_value(f) <= 0 or (today - since).days < 30:
+        return [], None
     flows, left = [], inv
     if sip > 0:
         d = since
@@ -146,7 +145,17 @@ def fund_xirr(f, today=None):
             d = _dt.date(y, m, 1)
     if left > 0:                                   # not explained by the SIP → lump sum
         flows.append((since, -left))
-    return xirr(flows + [(today, cur)]), "estimate"
+    return flows, "estimate"
+
+
+def fund_xirr(f, today=None):
+    """(xirr %, basis), see fund_flows."""
+    today = today or _dt.date.today()
+    flows, basis = fund_flows(f, today)
+    r = xirr(flows + [(today, fund_value(f))]) if flows else None
+    if r is None and basis == "transactions":
+        return fund_xirr({**f, "flows": []}, today)
+    return (r, basis) if flows else (None, None)
 
 
 # ── Mutual fund plan matching ─────────────────────────────────────
@@ -173,6 +182,7 @@ _LISTS = {
     "loan_list": ("outstanding", "emi", "rate", "months"),
     "goal_list": ("target", "saved", "years"),
     "fd_list": ("amount", "rate", "months"),
+    "rd_list": ("monthly", "rate", "months", "paid"),
     "gold_list": ("grams", "rate", "invested"),
     "re_list": ("purchased", "current", "rent", "loan"),
     "ins_list": ("cover", "premium", "maturity", "monthly_payout"),
@@ -248,6 +258,9 @@ def clean_profile(v):
                 p[k] = {str(a): num(b) for a, b in p[k].items()}
             else:
                 problems.append(f"{k} is not an object"); p.pop(k)
+    if "nw_history" in p:
+        h = p["nw_history"] if isinstance(p["nw_history"], dict) else {}
+        p["nw_history"] = {str(d): num(v) for d, v in h.items() if to_date(d)}
     if "monthly_budgets" in p:
         src, months = p["monthly_budgets"], {}
         if not isinstance(src, dict):
@@ -388,6 +401,8 @@ def format_workbook(kind):
 
 
 # ── Importing into a portfolio that already has holdings ──────────
+BROKER_NAMES = ["Zerodha", "Angel One", "Other broker"]
+
 def _same_stock(a, b):
     ia, ib = str(a.get("isin") or "").upper(), str(b.get("isin") or "").upper()
     if ia and ib:
@@ -395,22 +410,184 @@ def _same_stock(a, b):
     return a.get("ticker") == b.get("ticker") or str(a.get("name", "")).strip().lower() == str(b.get("name", "")).strip().lower()
 
 
-def merge_holdings(old, new, replace=True):
-    """Bring a holdings file into a portfolio. Returns (holdings, summary).
+def merge_holdings(old, new, broker):
+    """Bring one broker's file into a portfolio. Returns (holdings, summary).
 
-    replace=True: the file is the full truth; anything not in it is dropped.
-    replace=False: stocks in the file replace their old rows (duplicates included);
-    all other holdings stay.
-    Tickers the user confirmed by hand are kept either way."""
+    The file is the full truth for that broker: its old rows are replaced. Other brokers'
+    rows are untouched. Rows from before brokers were recorded are replaced when the
+    stock is in the file and kept (and reported) when it isn't.
+    Tickers the user confirmed by hand are kept."""
     rows = []
     for n in new:
-        before = [o for o in old if _same_stock(o, n)]
-        n = dict(n)
-        fixed = next((o for o in before if o.get("ticker_check") is False), None)
+        n = {**n, "broker": broker}
+        fixed = next((o for o in old if _same_stock(o, n) and o.get("ticker_check") is False), None)
         if fixed and n.get("ticker_check"):
             n.update(ticker=fixed["ticker"], ticker_check=False)
+        prior = next((o for o in old if o.get("ticker") == n.get("ticker") and num(o.get("ltp"))), None)
+        if prior and not num(n.get("ltp")):        # keep the last known price until a new one arrives
+            n.update({k: prior[k] for k in ("ltp", "prev_close", "priced_at") if k in prior}, market_value=round(num(n.get("qty")) * num(prior["ltp"]), 2))
         rows.append(n)
-    gone = [o for o in old if not any(_same_stock(o, n) for n in new)]
-    added = sum(1 for n in new if not any(_same_stock(o, n) for o in old))
-    summary = {"added": added, "updated": len(new) - added, "not_in_file": list(dict.fromkeys(o.get("name", "") for o in gone))}
-    return (rows if replace else gone + rows), summary
+    in_file = lambda o: any(_same_stock(o, n) for n in new)
+    others = [o for o in old if o.get("broker") and o["broker"] != broker]
+    unknown = [o for o in old if not o.get("broker") and not in_file(o)]
+    before = [o for o in old if o.get("broker") in (None, "", broker)]
+    added = sum(1 for n in new if not any(_same_stock(o, n) for o in before))
+    names = lambda xs: list(dict.fromkeys(o.get("name", "") for o in xs))
+    return others + unknown + rows, {"added": added, "updated": len(new) - added, "unknown": names(unknown),
+                                     "removed": names(o for o in old if o.get("broker") == broker and not in_file(o))}
+
+
+# ── Deposits (FD and RD) ──────────────────────────────────────────
+# Indian banks compound quarterly; interest is taken as paid at maturity. Figures are
+# estimates: the bank's own receipt is final. Without a rate, only the money put in counts.
+def _grow(amount, rate, start, end):
+    return amount * (1 + num(rate) / 400) ** (4 * max(0, (end - start).days) / 365)
+
+def add_months(d, n):
+    y, m = divmod(d.year * 12 + d.month - 1 + n, 12)
+    last = (_dt.date(y + (m == 11), (m + 1) % 12 + 1, 1) - _dt.timedelta(1)).day
+    return _dt.date(y, m + 1, min(d.day, last))
+
+def fd_values(f, today=None):
+    """{"now", "end"} — value today and at maturity (None when the dates aren't known)."""
+    today, amt = today or _dt.date.today(), num(f.get("amount"))
+    opened, matures = to_date(f.get("opened")), to_date(f.get("matures"))
+    if not opened:
+        return {"now": amt, "end": None}
+    return {"now": _grow(amt, f.get("rate"), opened, min(today, matures) if matures else today),
+            "end": _grow(amt, f.get("rate"), opened, matures) if matures else None}
+
+def rd_values(r, today=None):
+    """{"paid" (instalments), "deposited", "now", "end", "matures"}. When the number paid
+    isn't entered, every instalment due so far is taken as paid."""
+    today, m, n = today or _dt.date.today(), num(r.get("monthly")), int(num(r.get("months"), 12)) or 12
+    start = to_date(r.get("start"))
+    if not start:
+        paid = int(num(r.get("paid")))
+        return {"paid": paid, "deposited": m * paid, "now": m * paid, "end": None, "matures": None}
+    due = (today.year - start.year) * 12 + today.month - start.month + (1 if today.day >= start.day else 0)
+    paid = int(num(r["paid"])) if r.get("paid") not in (None, "") else due
+    paid, matures = max(0, min(n, paid)), add_months(start, n)
+    at = lambda k, end: sum(_grow(m, r.get("rate"), add_months(start, i), end) for i in range(k))
+    return {"paid": paid, "deposited": m * paid, "now": at(paid, min(today, matures)), "end": at(n, matures), "matures": matures}
+
+FD_COLUMNS = (("Account", "Needed. Your own group name, for example Personal", 18), ("Bank", "Needed", 20), ("Holder", "Optional. Whose FD it is", 14),
+              ("Amount", "Needed", 14), ("Rate %", "Interest rate a year. Without it no interest is counted", 10), ("Opened", "Needed. Day/month/year", 14),
+              ("Matures", "Day/month/year. Needed for reminders", 14), ("In net worth", "Yes or No. Empty means Yes", 14), ("Note", "Optional. Never write FD or account numbers", 40))
+RD_COLUMNS = (("RD name", "Needed. For example Home loan", 24), ("Bank", "Optional", 20), ("Monthly amount", "Needed", 16), ("Rate %", "Interest rate a year", 10),
+              ("First month", "Needed. Date of the first instalment", 14), ("Months", "Needed. How many instalments in total", 10),
+              ("Instalments paid", "Leave empty if none were missed: the app counts them", 18), ("In net worth", "Yes or No. Empty means Yes", 14), ("Note", "Optional", 40))
+
+LENT_COLUMNS = (("Person", "Needed", 24), ("Amount", "Needed. What they still owe you", 14), ("Date", "Optional. Day/month/year", 14), ("Note", "Optional", 40))
+
+def deposits_workbook(fds=(), rds=(), lent=()):
+    """The deposits Excel: a blank template, or filled with what is stored so it can be updated and uploaded again."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+    yes = lambda x: "No" if x.get("count") is False else "Yes"
+    blank = lambda v: v if v not in (0, 0.0, "") else None
+    data = {"FD": (FD_COLUMNS, [[f.get("account"), f.get("bank"), f.get("holder"), num(f.get("amount")), blank(num(f.get("rate"))), to_date(f.get("opened")), to_date(f.get("matures")),
+                                 yes(f), f.get("note")] for f in fds]),
+            "RD": (RD_COLUMNS, [[r.get("name"), r.get("bank"), num(r.get("monthly")), blank(num(r.get("rate"))), to_date(r.get("start")), int(num(r.get("months"))),
+                                 r.get("paid"), yes(r), r.get("note")] for r in rds]),
+            "Lent": (LENT_COLUMNS, [[str(x.get("name", "")).removeprefix("Lent to "), num(x.get("value")), to_date(x.get("date")), x.get("note")] for x in lent])}
+    head, fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3A5F")
+    wb = Workbook(); wb.remove(wb.active)
+    for name, (cols, rows) in data.items():
+        ws = wb.create_sheet(name)
+        ws.append([x[0] for x in cols])
+        for r in rows: ws.append(r)
+        for i, (title, _, width) in enumerate(cols, 1):
+            letter = get_column_letter(i)
+            ws.column_dimensions[letter].width = width
+            fmt = {"Date": "dd/mm/yyyy", "Opened": "dd/mm/yyyy", "Matures": "dd/mm/yyyy", "First month": "dd/mm/yyyy", "Amount": "#,##0", "Monthly amount": "#,##0"}.get(title)
+            for k in range(2, max(len(rows), 60) + 20):
+                if fmt: ws.cell(k, i).number_format = fmt
+            if title == "In net worth":
+                dv = DataValidation(type="list", formula1='"Yes,No"', allow_blank=True); ws.add_data_validation(dv); dv.add(f"{letter}2:{letter}400")
+        for x in ws[1]: x.font, x.fill = head, fill
+        ws.freeze_panes = "A2"
+    ws = wb.create_sheet("How to fill")
+    ws.append(["Sheet", "Column", "What to enter"])
+    for name, (cols, _) in data.items():
+        for title, note, _ in cols: ws.append([name, title, note])
+    ws.append(["", "Uploading", "Upload on the Upload page. FDs: every account in the file is replaced. RDs and money lent: replaced by name. Anything not in the file stays."])
+    for x in ws[1]: x.font, x.fill = head, fill
+    for letter, width in zip("ABC", (10, 22, 80)): ws.column_dimensions[letter].width = width
+    for row in ws.iter_rows(min_row=2):
+        for x in row: x.alignment = Alignment(wrap_text=True, vertical="top")
+    out = io.BytesIO(); wb.save(out)
+    return out.getvalue()
+
+def clean_deposit(kind, r):
+    """One row (template headings) → (record, problem). (None, None) for an empty row."""
+    t = lambda k: str(r.get(k) if r.get(k) is not None else "").strip()
+    date, rate = (lambda k: to_date(r[k]) if t(k) else None), num(r.get("Rate %"))
+    if 0 < rate < 0.3: rate *= 100                     # typed as a percentage cell: 7% is stored as 0.07
+    rate = round(rate, 4)
+    if kind == "Lent":
+        if not t("Person") and not num(r.get("Amount")): return None, None
+        if not t("Person"): return None, "the person's name is missing."
+        if num(r.get("Amount")) <= 0: return None, "the amount is missing."
+        if t("Date") and not date("Date"): return None, f"Date '{t('Date')}' isn't a date. Use day/month/year."
+        return {"name": f"Lent to {t('Person')}", "type": "Money lent", "value": num(r.get("Amount")), "invested": 0, "monthly": 0, "owner": "self",
+                "date": date("Date").isoformat() if date("Date") else "", "note": t("Note")}, None
+    base = {"bank": t("Bank"), "rate": rate, "count": t("In net worth").lower() not in ("no", "n", "false"), "note": t("Note")}
+    for k in ("Opened", "Matures", "First month"):
+        if t(k) and k in r and not date(k): return None, f"{k} '{t(k)}' isn't a date. Use day/month/year."
+    if kind == "FD":
+        if not num(r.get("Amount")) and not t("Bank"): return None, None
+        if num(r.get("Amount")) <= 0: return None, "the amount is missing."
+        if not t("Bank"): return None, "the bank is missing."
+        o, m = date("Opened"), date("Matures")
+        if o and m and m <= o: return None, "the maturity date is before the opening date."
+        return {**base, "account": t("Account") or "Other", "holder": t("Holder"), "amount": num(r.get("Amount")), "opened": o.isoformat() if o else "", "matures": m.isoformat() if m else ""}, None
+    if not num(r.get("Monthly amount")) and not t("RD name"): return None, None
+    if num(r.get("Monthly amount")) <= 0: return None, "the monthly amount is missing."
+    if not date("First month"): return None, "the first month is missing."
+    return {**base, "name": t("RD name") or "RD", "monthly": num(r.get("Monthly amount")), "start": date("First month").isoformat(), "months": int(num(r.get("Months"), 12)) or 12,
+            "paid": int(num(r.get("Instalments paid"))) if t("Instalments paid") else None}, None
+
+def parse_deposits(data):
+    """The deposits Excel → (fds, rds, money lent, problems)."""
+    import io
+    from openpyxl import load_workbook
+    try:
+        wb = load_workbook(io.BytesIO(data), data_only=True)
+    except Exception:
+        return [], [], [], ["That file could not be opened. Upload the deposits Excel as .xlsx."]
+    out, problems = {"FD": [], "RD": [], "Lent": []}, []
+    if not set(out) & set(wb.sheetnames):
+        return [], [], [], ["This isn't the deposits Excel: it needs a sheet named FD, RD or Lent."]
+    for kind, cols in (("FD", FD_COLUMNS), ("RD", RD_COLUMNS), ("Lent", LENT_COLUMNS)):
+        if kind not in wb.sheetnames: continue
+        rows = list(wb[kind].iter_rows(values_only=True))
+        head = [str(h or "").strip().lower() for h in (rows[0] if rows else [])]
+        need = "monthly amount" if kind == "RD" else "amount"
+        if need not in head:
+            problems.append(f"The {kind} sheet has no '{need.capitalize()}' heading in its first row."); continue
+        where = {c[0]: head.index(c[0].lower()) for c in cols if c[0].lower() in head}
+        for n, row in enumerate(rows[1:], 2):
+            rec, bad = clean_deposit(kind, {k: row[i] for k, i in where.items()})
+            if bad: problems.append(f"{kind} sheet, row {n}: {bad}")
+            elif rec: out[kind].append(rec)
+    if not problems and not any(out.values()):
+        problems.append("No deposits were found in that file.")
+    return out["FD"], out["RD"], out["Lent"], problems
+
+def merge_deposits(p, fds, rds):
+    """Replace the accounts (FD) and names (RD) that are in the file; keep the rest. An FD
+    that only moved to another account name is recognised, so renaming never duplicates it."""
+    acc, names = {f["account"].lower() for f in fds}, {r["name"].lower() for r in rds}
+    ident = lambda f: (str(f.get("bank") or "").lower(), num(f.get("amount")), f.get("opened") or "", str(f.get("holder") or "").lower())
+    moved = {ident(f) for f in fds if f.get("opened")}
+    keep_fd = [f for f in p.get("fd_list", []) if str(f.get("account") or "").lower() not in acc and ident(f) not in moved]
+    keep_rd = [r for r in p.get("rd_list", []) if str(r.get("name") or "").lower() not in names]
+    return keep_fd + fds, keep_rd + rds
+
+def merge_lent(registry, lent):
+    names = {x["name"].lower() for x in lent}
+    return [a for a in registry if not (a.get("type") == "Money lent" and str(a.get("name", "")).lower() in names)] + lent

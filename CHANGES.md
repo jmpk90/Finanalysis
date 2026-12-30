@@ -81,3 +81,27 @@
 - Editing funds, assets and loans happens in one form under each table. "Quick edit" on Wealth was removed (use Profile and Liabilities).
 
 Upload `equitex_ui.py` with the other files, and replace `.streamlit/config.toml`.
+
+---
+
+# Release: import formats
+
+- Download buttons for the Zerodha, Angel One, other-broker and mutual fund formats, next to each upload box and in Settings. Each file has a sheet to fill in and a "How to fill" guide.
+- Fixed: the Excel option for mutual funds always showed the PDF upload.
+- Mutual fund Excel imports now let you choose the account, like PDFs. A fund file uploaded as stocks is refused with a clear message.
+- The old .xls type is no longer offered, because it could not be read. Save such files as .xlsx.
+
+---
+
+# Release: tidy folders
+
+The app now lives in the `equitex` folder; see README.md. `FinAnalysis_Pro.py` is still the file to run.
+Delete these old files from GitHub: equitex_core.py, equitex_store.py, equitex_ui.py, finance_advisor.py,
+mf_module.py, supabase_setup.sql, CHANGES.md (the last two are now in `docs`).
+
+---
+
+# Release: import replaces
+
+- Importing holdings into a portfolio now replaces the old ones instead of adding to them. A second choice updates matching stocks and keeps the rest.
+- A file with no holdings never removes anything. Tickers you confirmed are kept.

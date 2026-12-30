@@ -3,7 +3,7 @@ import hashlib
 import pathlib
 
 # 1.XYZ: X = major change, Y = minor change, Z = small fix
-VERSION = "1.200"
+VERSION = "1.201"
 RELEASED = "30 Dec 2026"
 # Fingerprint of every file in this release, written by tests/build.py
 FILES = {
